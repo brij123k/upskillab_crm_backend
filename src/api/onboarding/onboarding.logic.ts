@@ -28,7 +28,11 @@ const EMPLOYEE_EDITABLE_FIELDS = [
   'bankDetails',
   'educationalDetails',
   'documents',
+  'experience',
 ] as const;
+
+/** Previous companies an experienced employee must add (the last two at most). */
+const MAX_COMPANIES = 2;
 
 const ALLOWED_UPLOAD_TYPES = [
   'image/jpeg',
@@ -101,7 +105,46 @@ function validateSubmission(dto: SubmitOnboardingDto): string | null {
     }
     if (!filled(row.certificate)) return `${q.label} marksheet is required`;
   }
+
+  const exp: any = dto.experience;
+  if (!exp || typeof exp.isFresher !== 'boolean') return 'Please choose whether you are a fresher or experienced';
+  if (!exp.isFresher) {
+    const list: any[] = Array.isArray(exp.companies) ? exp.companies : [];
+    if (list.length < 1) return 'Add at least one previous company';
+    if (list.length > MAX_COMPANIES) return `Add at most ${MAX_COMPANIES} previous companies (your last two)`;
+    for (let i = 0; i < list.length; i += 1) {
+      const c = list[i] || {};
+      const label = list.length > 1 ? `Company ${i + 1}` : 'Previous company';
+      if (!filled(c.companyName)) return `${label}: company name is required`;
+      if (!filled(c.designation)) return `${label}: designation is required`;
+      if (!(Number(c.ctc) > 0)) return `${label}: CTC is required`;
+      if (!filled(c.offerLetter)) return `${label}: offer letter is required`;
+      // The most recent company may still be serving notice - its letters can follow later.
+      if (i > 0 && !filled(c.experienceLetter)) return `${label}: experience letter is required`;
+      if (i > 0 && !filled(c.relievingLetter)) return `${label}: relieving letter is required`;
+      const slips = (Array.isArray(c.salarySlips) ? c.salarySlips : []).filter(filled);
+      if (slips.length < 3) return `${label}: upload the last 3 salary slips`;
+    }
+  }
   return null;
+}
+
+/** Keep only the experience fields we store. */
+function cleanExperience(exp: any) {
+  if (!exp) return undefined;
+  if (exp.isFresher) return { isFresher: true, companies: [] };
+  return {
+    isFresher: false,
+    companies: (Array.isArray(exp.companies) ? exp.companies : []).slice(0, MAX_COMPANIES).map((c: any) => ({
+      companyName: String(c?.companyName || '').trim(),
+      designation: String(c?.designation || '').trim(),
+      ctc: Number(c?.ctc) || 0,
+      offerLetter: c?.offerLetter || undefined,
+      experienceLetter: c?.experienceLetter || undefined,
+      relievingLetter: c?.relievingLetter || undefined,
+      salarySlips: (Array.isArray(c?.salarySlips) ? c.salarySlips : []).filter(filled).slice(0, 3),
+    })),
+  };
 }
 
 @Injectable()
@@ -182,6 +225,7 @@ export class OnboardingLogic {
     if (payload.bankDetails?.ifscCode) {
       payload.bankDetails.ifscCode = String(payload.bankDetails.ifscCode).toUpperCase();
     }
+    if (payload.experience !== undefined) payload.experience = cleanExperience(payload.experience);
     return payload;
   }
 
@@ -194,6 +238,9 @@ export class OnboardingLogic {
       submittedAt: o.submittedAt,
       approvedAt: o.approvedAt,
       submissionCount: o.submissionCount || 0,
+      correctionNote: o.correctionNote,
+      correctionRequestedAt: o.correctionRequestedAt,
+      correctionHistory: o.correctionHistory || [],
       token: o.token,
       link: o.token ? this.buildLink(o.token, req) : null,
     };
@@ -284,6 +331,50 @@ export class OnboardingLogic {
       user: { ...user, onboarding: undefined },
       profile,
       onboarding: this.serializeOnboarding(user, req),
+    };
+  }
+
+  /**
+   * Send the submitted form back to the employee with a note. The same link
+   * opens again (pre-filled) and the note is shown at the top of it.
+   */
+  async requestChanges(actor: any, userId: string, note: string, baseUrl?: string, req?: any) {
+    this.assertOnboardingAccess(actor);
+    await this.userLogic.assertCanManageUser(actor, userId);
+    const user = await this.findUserOrThrow(userId);
+    const text = String(note || '').trim();
+    if (!text) throw new BadRequestException('Write what the employee has to correct');
+    if (text.length > 2000) throw new BadRequestException('The note is too long (max 2000 characters)');
+    if (![OnboardingStatus.SUBMITTED, OnboardingStatus.CHANGES_REQUESTED].includes(user.onboarding?.status as OnboardingStatus)) {
+      throw new BadRequestException('Only a submitted form can be sent back for correction');
+    }
+    const token = user.onboarding?.token || randomBytes(24).toString('hex');
+    const now = new Date();
+    const by = this.actorId(actor);
+    const updated = await this.userModel.findByIdAndUpdate(
+      userId,
+      {
+        $set: {
+          'onboarding.token': token,
+          'onboarding.linkActive': true,
+          'onboarding.status': OnboardingStatus.CHANGES_REQUESTED,
+          'onboarding.correctionNote': text,
+          'onboarding.correctionRequestedAt': now,
+          'onboarding.correctionRequestedBy': by,
+        },
+        $push: { 'onboarding.correctionHistory': { note: text, at: now, by } },
+      },
+      { new: true },
+    );
+    const link = this.buildLink(token, req, baseUrl);
+    const emailSent = await this.emailService.onboardingCorrection(user.email, user.name, link, text);
+    return {
+      message: emailSent
+        ? 'Sent back to the employee for correction (email sent)'
+        : 'Sent back for correction - the email could not be sent, share the link manually',
+      link,
+      emailSent,
+      onboarding: this.serializeOnboarding(updated, req),
     };
   }
 
@@ -382,6 +473,14 @@ export class OnboardingLogic {
       submittedAt: user.onboarding?.submittedAt,
       user: { name: user.name },
       hrEmail: ONBOARDING_HR_EMAIL,
+      correctionNote:
+        user.onboarding?.linkActive && user.onboarding?.status === OnboardingStatus.CHANGES_REQUESTED
+          ? user.onboarding?.correctionNote
+          : undefined,
+      correctionRequestedAt:
+        user.onboarding?.linkActive && user.onboarding?.status === OnboardingStatus.CHANGES_REQUESTED
+          ? user.onboarding?.correctionRequestedAt
+          : undefined,
     };
 
     // Don't expose any details once the link is closed.
@@ -437,6 +536,7 @@ export class OnboardingLogic {
           'onboarding.status': OnboardingStatus.SUBMITTED,
           'onboarding.submittedAt': new Date(),
         },
+        $unset: { 'onboarding.correctionNote': '' },
         $inc: { 'onboarding.submissionCount': 1 },
       },
       { new: true },

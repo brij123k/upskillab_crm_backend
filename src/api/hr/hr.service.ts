@@ -200,7 +200,7 @@ export class HrService {
       throw new BadRequestException('Only PDF, images (JPG, PNG, WEBP), Word or Excel files are allowed');
     }
     if (file.size > 10 * 1024 * 1024) throw new BadRequestException('File must be 10 MB or smaller');
-    const allowed = ['documents', 'expenses'];
+    const allowed = ['documents', 'expenses', 'letters'];
     const data = await this.uploader.uploadFile(file, `hr/${allowed.includes(folder) ? folder : 'documents'}`);
     return { success: true, data };
   }
@@ -648,7 +648,7 @@ export class HrService {
     const [users, profiles, departments, attendance, leavesToday, pendingLeaves, exits, expenses] = await Promise.all([
       this.db
         .collection('users')
-        .find(idFilter('_id'), { projection: { name: 1, employeeId: 1, status: 1, isBlocked: 1, createdAt: 1, onboarding: 1 } })
+        .find(idFilter('_id'), { projection: { name: 1, employeeId: 1, status: 1, isBlocked: 1, createdAt: 1, onboarding: 1, offerLetter: 1, joining: 1 } })
         .toArray(),
       this.db
         .collection('profiles')
@@ -746,9 +746,26 @@ export class HrService {
     let linkShared = 0;
     const awaitingReview: any[] = [];
     for (const u of users) {
-      if (u.onboarding?.status === 'pending') linkShared += 1;
+      if (u.onboarding?.status === 'pending' || u.onboarding?.status === 'changes_requested') linkShared += 1;
       if (u.onboarding?.status === 'submitted') awaitingReview.push({ ...brief(u), submittedAt: u.onboarding?.submittedAt || null });
     }
+
+    /* offer letters → joining */
+    const offers = { notSent: 0, awaitingResponse: 0, accepted: 0, declined: 0, readyToJoin: 0, joiningSoon: [] as any[] };
+    for (const u of users) {
+      const o = u.offerLetter;
+      const j = u.joining;
+      if (!o?.status || j?.status === 'joined') continue;
+      if (o.status === 'generated') offers.notSent += 1;
+      else if (o.status === 'sent') offers.awaitingResponse += 1;
+      else if (o.status === 'declined') offers.declined += 1;
+      else if (o.status === 'accepted') {
+        if (j?.status === 'ready') offers.readyToJoin += 1;
+        else offers.accepted += 1;
+        offers.joiningSoon.push({ ...brief(u), joiningDate: o.joiningDate || null, designation: o.designation || null, accountApproved: j?.status === 'ready' });
+      }
+    }
+    offers.joiningSoon.sort((a, b) => String(a.joiningDate || '9999').localeCompare(String(b.joiningDate || '9999')));
 
     /* attendance today (active + probation employees) */
     const att = { total: working.length, present: 0, halfDay: 0, onLeave: 0, absent: 0, weekOffOrHoliday: 0, notMarked: 0 };
@@ -821,6 +838,7 @@ export class HrService {
       onLeaveToday,
       pendingLeaves,
       onboarding: { linkShared, awaitingReview: awaitingReview.length, awaitingReviewList: awaitingReview.slice(0, 8) },
+      offers: { ...offers, joiningSoon: offers.joiningSoon.slice(0, 8) },
       exits: { pending: pendingExits.length, pendingList: pendingExits.slice(0, 8), upcoming: upcomingExits.slice(0, 8) },
       expenses: { awaitingApproval: exp(ExpenseStatus.SUBMITTED), awaitingPayment: exp(ExpenseStatus.APPROVED) },
       newJoiners: newJoiners.slice(0, 8),

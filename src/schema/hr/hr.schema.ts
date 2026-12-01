@@ -70,6 +70,10 @@ export class ExitRequest extends Document {
   @Prop()
   deactivatedAt?: Date;
 
+  /** Relieving letter generated from Exit Management. */
+  @Prop({ type: Object, default: undefined })
+  relievingLetter?: { number?: string; fileUrl?: string; generatedAt?: Date; generatedBy?: Types.ObjectId; sentAt?: Date; documentId?: Types.ObjectId };
+
   createdAt: Date;
   updatedAt: Date;
 }

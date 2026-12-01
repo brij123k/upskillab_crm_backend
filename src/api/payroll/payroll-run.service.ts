@@ -745,9 +745,13 @@ export class PayrollRunService {
     if (![PayrollRunStatus.APPROVED, PayrollRunStatus.CLOSED].includes(run.status)) {
       throw new BadRequestException('Payslips can be generated after the monthly payroll is approved');
     }
-    const filter: any = { runId: run._id };
+    // A payslip is issued only after the salary has been paid.
+    const filter: any = { runId: run._id, 'payment.status': 'paid' };
     if (dto.employeeIds?.length) filter.employeeId = { $in: dto.employeeIds.map(oid) };
     const entries: any[] = await this.entryModel.find(filter).sort({ 'employee.name': 1 }).lean();
+    if (!entries.length) {
+      throw new BadRequestException('Payslips are generated after the salary is paid – mark the salary as paid in Salary Payments first');
+    }
     // Keep the snapshot fresh (bank, UAN … may have been added after calculation).
     const snapshots = await this.employeeSnapshots(entries.map((e) => String(e.employeeId)));
     let seq = await this.entryModel.countDocuments({ runId: run._id, payslip: { $ne: null } });
@@ -762,7 +766,8 @@ export class PayrollRunService {
       generated += 1;
     }
     await this.pushHistory(run._id, 'PAYSLIPS_GENERATED', user, `${generated} payslips`);
-    return { generated };
+    const unpaid = await this.entryModel.countDocuments({ runId: run._id, 'payment.status': { $ne: 'paid' } });
+    return { generated, skippedUnpaid: unpaid };
   }
 
   async listPayslips(month: string, user: any) {

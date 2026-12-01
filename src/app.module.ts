@@ -41,6 +41,7 @@ import { EnrolledLeadModule } from './api/enrolled_leads/enrolled-lead.module';
 import { OnboardingModule } from './api/onboarding/onboarding.module';
 import { PayrollModule } from './api/payroll/payroll.module';
 import { HrModule } from './api/hr/hr.module';
+import { LettersModule } from './api/letters/letters.module';
 @Module({
   imports: [
 ConfigModule.forRoot({
@@ -54,6 +55,7 @@ ConfigModule.forRoot({
     OnboardingModule,
     PayrollModule,
     HrModule,
+    LettersModule,
     DepartmentModule,
     LeadStageModule,
     LeadModule,

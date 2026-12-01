@@ -19,6 +19,7 @@ import { Roles } from 'src/common/decorators/roles.decorator';
 import {
   ApproveOnboardingDto,
   GenerateOnboardingLinkDto,
+  RequestOnboardingChangesDto,
   SubmitOnboardingDto,
 } from 'src/dto/onboarding/onboarding.dto';
 import { OnboardingLogic } from './onboarding.logic';
@@ -58,6 +59,12 @@ export class OnboardingStaffController {
   @ApiOperation({ summary: 'Deactivate the onboarding link' })
   revoke(@Param('id') userId: string, @Req() req: any) {
     return this.logic.revokeLink(req.user, userId, req);
+  }
+
+  @Patch(':id/onboarding/request-changes')
+  @ApiOperation({ summary: 'Send the submitted form back to the employee with a note (re-opens the link)' })
+  requestChanges(@Param('id') userId: string, @Body() dto: RequestOnboardingChangesDto, @Req() req: any) {
+    return this.logic.requestChanges(req.user, userId, dto.note, dto.baseUrl, req);
   }
 
   @Patch(':id/onboarding/approve')

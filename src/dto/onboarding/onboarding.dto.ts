@@ -89,6 +89,33 @@ export class SubmitOnboardingDto {
     passbook?: string;
     educationalCertificates?: string[];
   };
+
+  @ApiPropertyOptional({ description: 'Fresher, or the last 1-2 companies with letters and last 3 salary slips' })
+  @IsOptional()
+  @IsObject()
+  experience?: {
+    isFresher?: boolean;
+    companies?: {
+      companyName?: string;
+      designation?: string;
+      ctc?: number;
+      offerLetter?: string;
+      experienceLetter?: string;
+      relievingLetter?: string;
+      salarySlips?: string[];
+    }[];
+  };
+}
+
+export class RequestOnboardingChangesDto {
+  @ApiPropertyOptional({ description: 'What the employee has to correct (shown on the link and emailed)' })
+  @IsString()
+  note: string;
+
+  @ApiPropertyOptional({ description: 'Frontend origin used to build the link' })
+  @IsOptional()
+  @IsString()
+  baseUrl?: string;
 }
 
 export class GenerateOnboardingLinkDto {

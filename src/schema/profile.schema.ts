@@ -182,6 +182,24 @@ export class Profile extends Document {
   @Prop({ type: Documents, default: {} })
   documents?: Documents;
 
+  /**
+   * Work experience from the onboarding form. Freshers add nothing; others
+   * add 1–2 previous companies with their letters and last 3 salary slips.
+   */
+  @Prop({ type: Object, default: undefined })
+  experience?: {
+    isFresher?: boolean;
+    companies?: {
+      companyName?: string;
+      designation?: string;
+      ctc?: number;
+      offerLetter?: string;
+      experienceLetter?: string;
+      relievingLetter?: string;
+      salarySlips?: string[];
+    }[];
+  };
+
   /** Payroll / payslip details (UAN, PF a/c, ESI no., joining date). */
   @Prop({ type: Object, default: {} })
   statutoryDetails?: {
