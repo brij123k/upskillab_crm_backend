@@ -30,6 +30,22 @@ export class IVRController {
   }
 
   @UseGuards(JwtAuthGuard, RoleGuard)
+  @Roles('Admin')
+  @Get('number-setting')
+  @ApiOperation({ summary: 'Number currently applied to all IVR employees' })
+  getNumberSetting() {
+    return this.smartfloService.getIvrSetting();
+  }
+
+  @UseGuards(JwtAuthGuard, RoleGuard)
+  @Roles('Admin')
+  @Post('apply-number-all')
+  @ApiOperation({ summary: 'Apply one Smartflo number to every IVR-registered employee (CRM + Smartflo)' })
+  applyNumberToAll(@Body() body: { callerId: string }, @Req() req: any) {
+    return this.smartfloService.applyNumberToAll(body?.callerId, req.user?.userId);
+  }
+
+  @UseGuards(JwtAuthGuard, RoleGuard)
   @Roles('Admin', 'bd')
   @Post('click-to-call')
   @ApiOperation({ summary: 'Click To Call' })

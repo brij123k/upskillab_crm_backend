@@ -202,7 +202,15 @@ User extends Document {
 
   @Prop()
   CallerIds:number[];
-  
+
+  /** Smartflo user id (GET /v1/users "id"), used to PATCH the caller ID on Smartflo. */
+  @Prop()
+  smartfloUserId?: string;
+
+  /** DID this employee calls out from (sent as caller_id in click to call). */
+  @Prop()
+  ivrCallerNumber?: string;
+
   @Prop()
   otpExpiry: Date;
 

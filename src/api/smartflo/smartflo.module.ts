@@ -1,6 +1,7 @@
 import { LeadStage, LeadStageSchema } from 'src/schema/lead_management/lead-stage.schema';
 import { LeadStageHistory, LeadStageHistorySchema } from 'src/schema/lead_management/LeadStageHistory.schema';
 import { Module } from '@nestjs/common';
+import { IvrSetting, IvrSettingSchema } from 'src/schema/ivr-setting.schema';
 import { MongooseModule } from '@nestjs/mongoose';
 import { Profile, ProfileSchema } from 'src/schema/profile.schema';
 import { UserActivityModule } from '../user-activity/user-activity.module';
@@ -30,6 +31,7 @@ import {
       { name: EnrolledLead.name, schema: EnrolledLeadSchema },
       { name: LeadStage.name, schema: LeadStageSchema },
       { name: LeadStageHistory.name, schema: LeadStageHistorySchema },
+      { name: IvrSetting.name, schema: IvrSettingSchema },
     ]),
     SocketModule,
     LeadHistoryModule,

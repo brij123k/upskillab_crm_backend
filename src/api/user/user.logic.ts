@@ -843,7 +843,24 @@ async getDirectUsersUnder(
       password: dto.password,
       caller_ids: dto.caller_ids
     });
-    await this.userData.update(new Types.ObjectId(dto.UserId), { IVREnabled: true, CallerIds: dto.caller_ids })
+    const created: any = user;
+    const smartfloUserId = created?.data?.id ?? created?.id ?? created?.user_id ?? created?.data?.user_id;
+    let ivrCallerNumber: string | undefined;
+    try {
+      const firstId = Array.isArray(dto.caller_ids) ? dto.caller_ids[0] : undefined;
+      if (firstId != null) {
+        const numbers = await this.smartfloService.getCallerIds();
+        ivrCallerNumber = numbers.find((n: any) => String(n.id) === String(firstId))?.value;
+      }
+    } catch {
+      // Calling still works with the account default if the lookup fails.
+    }
+    await this.userData.update(new Types.ObjectId(dto.UserId), {
+      IVREnabled: true,
+      CallerIds: dto.caller_ids,
+      ...(smartfloUserId != null ? { smartfloUserId: String(smartfloUserId) } : {}),
+      ...(ivrCallerNumber ? { ivrCallerNumber } : {}),
+    } as any)
     return user
   }
 

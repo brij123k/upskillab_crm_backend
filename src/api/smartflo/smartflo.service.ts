@@ -18,6 +18,11 @@ import { User } from 'src/schema/user.schema';
 import { EnrolledLead } from 'src/schema/enrolled_leads/enrolled-lead.schema';
 import { LeadStage } from 'src/schema/lead_management/lead-stage.schema';
 import { LeadStageHistory } from 'src/schema/lead_management/LeadStageHistory.schema';
+import { IvrSetting } from 'src/schema/ivr-setting.schema';
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Gap between Smartflo calls in bulk updates (limit is ~3 req/s for the account). */
+const SMARTFLO_PACE_MS = 700;
 
 /** Last 10 digits of a phone number (Indian mobile without country code). */
 const lastTenDigits = (num?: string | number | null) =>
@@ -32,7 +37,7 @@ export class SmartfloService {
     private readonly leadModel: Model<Lead>,
 
     @InjectModel(User.name)
-    private readonly userModel: Model<Lead>,
+    private readonly userModel: Model<User>,
     private readonly socketGateway: SocketGateway,
 
     private readonly leadHistoryLogic: LeadHistoryLogic,
@@ -49,6 +54,9 @@ export class SmartfloService {
 
     @InjectModel(LeadStageHistory.name)
     private readonly leadStageHistoryModel: Model<LeadStageHistory>,
+
+    @InjectModel(IvrSetting.name)
+    private readonly ivrSettingModel: Model<IvrSetting>,
     ) { }
    
 
@@ -72,9 +80,12 @@ export class SmartfloService {
       response: body ?? null,
     });
     if (status) {
-      const detail = typeof body === 'string' ? body : body?.message || body?.error || body?.msg;
+      // 422s carry the real reason in "errors", e.g. ["Each value in caller_id must be of type number."]
+      const fieldErrors = Array.isArray(body?.errors) ? body.errors.filter(Boolean).join('; ') : '';
+      const base = typeof body === 'string' ? body : body?.message || body?.error || body?.msg;
+      const detail = [base, fieldErrors].filter(Boolean).join(' – ');
       return new HttpException(
-        { message: `Smartflo rejected the call request${detail ? `: ${detail}` : ` (HTTP ${status})`}`, smartflo: body ?? null },
+        { message: `Smartflo rejected the request${detail ? `: ${detail}` : ` (HTTP ${status})`}`, smartflo: body ?? null },
         status,
       );
     }
@@ -85,7 +96,7 @@ export class SmartfloService {
 
   // ✅ COMMON REQUEST FUNCTION
   private async makeRequest(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PATCH',
     endpoint: string,
     data?: any,
     params?: any,
@@ -173,6 +184,219 @@ async getCallerIds() {
     }));
 }
 
+/**
+ * Number used as caller_id for click to call: the employee's own assigned DID,
+ * then the number applied to everyone, then env CALLERID. Smartflo uses the
+ * account's pilot number when caller_id is left out.
+ */
+private async resolveCallerNumber(userId?: string): Promise<string | undefined> {
+  let own: string | undefined;
+  if (userId && Types.ObjectId.isValid(String(userId))) {
+    const u: any = await this.userModel
+      .findById(userId)
+      .select('ivrCallerNumber IVREnabled')
+      .lean();
+    if (u?.IVREnabled && u?.ivrCallerNumber) own = u.ivrCallerNumber;
+  }
+  if (!own) {
+    const setting: any = await this.ivrSettingModel.findOne({ key: 'default' }).lean();
+    own = setting?.did;
+  }
+  const n = lastTenDigits(own || process.env.CALLERID);
+  return n.length === 10 ? n : undefined;
+}
+
+/**
+ * PATCH /v1/user/{id}, retrying on 429 "Too Many Requests" (account-level rate
+ * limit, no Retry-After header is documented) with a growing wait.
+ */
+private async patchUserWithRetry(smartfloUserId: string, body: any) {
+  const waits = [1500, 3000, 6000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await this.makeRequest('PATCH', `/user/${smartfloUserId}`, body);
+    } catch (e: any) {
+      const status = typeof e?.getStatus === 'function' ? e.getStatus() : undefined;
+      if (status !== 429 || attempt >= waits.length) throw e;
+      await sleep(waits[attempt]);
+    }
+  }
+}
+
+/** All Smartflo users (GET /v1/users is paged with last_seen_id / has_more). */
+private async fetchAllSmartfloUsers(): Promise<any[]> {
+  const all: any[] = [];
+  let lastSeenId: any = undefined;
+  for (let page = 0; page < 50; page++) {
+    const res: any = await this.makeRequest('GET', '/users', undefined, {
+      limit: 100,
+      ...(lastSeenId ? { last_seen_id: lastSeenId } : {}),
+    });
+    const rows = Array.isArray(res) ? res : res?.data || [];
+    all.push(...rows);
+    if (Array.isArray(res) || !res?.has_more || !res?.last_seen_id || rows.length === 0) break;
+    lastSeenId = res.last_seen_id;
+  }
+  return all;
+}
+
+/**
+ * Who gets a bulk-applied number: IVR-registered, status "active" and not
+ * blocked. Inactive / probation / resigned / blocked users are skipped.
+ */
+private readonly eligibleIvrFilter = {
+  IVREnabled: true,
+  status: 'active',
+  isBlocked: { $ne: true },
+};
+
+/** Counts of everyone the bulk apply leaves out, by reason. */
+private async skippedIvrCounts() {
+  const [notIvr, ivrNotActive, ivrBlocked] = await Promise.all([
+    this.userModel.countDocuments({ IVREnabled: { $ne: true } }),
+    this.userModel.countDocuments({ IVREnabled: true, status: { $ne: 'active' } }),
+    this.userModel.countDocuments({ IVREnabled: true, status: 'active', isBlocked: true }),
+  ]);
+  return { notIvr, ivrNotActive, ivrBlocked, total: notIvr + ivrNotActive + ivrBlocked };
+}
+
+/** Current IVR number applied to everyone, if any. */
+async getIvrSetting() {
+  const setting: any = await this.ivrSettingModel.findOne({ key: 'default' }).lean();
+  const [total, ivr, skipped] = await Promise.all([
+    this.userModel.countDocuments({}),
+    this.userModel.countDocuments(this.eligibleIvrFilter),
+    this.skippedIvrCounts(),
+  ]);
+  return {
+    callerId: setting?.callerId ?? null,
+    did: setting?.did ?? null,
+    alias: setting?.alias ?? null,
+    appliedAt: setting?.appliedAt ?? null,
+    lastResult: setting?.lastResult ?? null,
+    envFallback: process.env.CALLERID || null,
+    totalUsers: total,
+    ivrUsers: ivr, // eligible: IVR + active + not blocked
+    skipped,
+  };
+}
+
+/**
+ * Apply one Smartflo number to every IVR-registered employee at once:
+ * PATCH /v1/user/{id} { caller_id: [<my_number id>] } on Smartflo, then save
+ * the DID on the CRM user so click to call sends it as caller_id. Only active,
+ * unblocked IVR-registered employees are updated; everyone else is skipped.
+ */
+async applyNumberToAll(callerId: string, appliedBy?: string) {
+  if (!callerId) throw new BadRequestException('Choose a number to apply');
+
+  const numbers = await this.getCallerIds();
+  const chosen = numbers.find((n: any) => String(n.id) === String(callerId));
+  if (!chosen) {
+    throw new BadRequestException('That number is not on your Smartflo account any more');
+  }
+
+  const [smartfloUsers, crmUsers] = await Promise.all([
+    this.fetchAllSmartfloUsers(),
+    this.userModel
+      .find(this.eligibleIvrFilter)
+      .select('_id name number email smartfloUserId')
+      .lean(),
+  ]);
+  const skipped = await this.skippedIvrCounts();
+
+  const byId = new Map<string, any>();
+  const byPhone = new Map<string, any>();
+  const byLogin = new Map<string, any>();
+  for (const su of smartfloUsers) {
+    byId.set(String(su.id), su);
+    const phone = lastTenDigits(su?.agent?.follow_me_number);
+    if (phone.length === 10) byPhone.set(phone, su);
+    if (su?.login_id) byLogin.set(String(su.login_id).toLowerCase(), su);
+  }
+
+  const updated: any[] = [];
+  const failed: any[] = [];
+  const notOnSmartflo: any[] = [];
+
+  let first = true;
+  for (const u of crmUsers as any[]) {
+    // Smartflo allows ~3 requests/second for the whole account (all APIs), so pace the updates.
+    if (!first) await sleep(SMARTFLO_PACE_MS);
+    first = false;
+    const phone = lastTenDigits(u.number);
+    const loginGuess = String(u.email || '').split('@')[0].toLowerCase();
+    const su =
+      (u.smartfloUserId && byId.get(String(u.smartfloUserId))) ||
+      (phone.length === 10 && byPhone.get(phone)) ||
+      (loginGuess && byLogin.get(loginGuess));
+
+    const who = { userId: String(u._id), name: u.name, number: u.number };
+    if (!su) {
+      notOnSmartflo.push({ ...who, reason: 'No Smartflo user with this mobile number' });
+      continue;
+    }
+    try {
+      // Smartflo rejects strings here ("Each value in caller_id must be of type number"),
+      // although the patch-a-user docs list it as array of string.
+      await this.patchUserWithRetry(String(su.id), { caller_id: [Number(chosen.id)] });
+      await this.userModel.updateOne(
+        { _id: u._id },
+        {
+          $set: {
+            smartfloUserId: String(su.id),
+            CallerIds: [Number(chosen.id)],
+            ivrCallerNumber: chosen.value,
+          },
+        },
+      );
+      updated.push({ ...who, smartfloUserId: String(su.id) });
+    } catch (e: any) {
+      failed.push({ ...who, reason: e?.getResponse?.()?.message || e?.message || 'Smartflo update failed' });
+    }
+  }
+
+  const lastResult = {
+    updated: updated.length,
+    failed: failed.length,
+    notOnSmartflo: notOnSmartflo.length,
+    skippedNotIvr: skipped.notIvr,
+    skippedNotActive: skipped.ivrNotActive,
+    skippedBlocked: skipped.ivrBlocked,
+  };
+
+  // Becomes the click-to-call default only when at least one employee got it,
+  // so a failed run does not switch everyone's outgoing number.
+  if (updated.length > 0) {
+    await this.ivrSettingModel.updateOne(
+      { key: 'default' },
+      {
+        $set: {
+          callerId: String(chosen.id),
+          did: chosen.value,
+          alias: chosen.label,
+          appliedAt: new Date(),
+          lastResult,
+          ...(appliedBy && Types.ObjectId.isValid(appliedBy)
+            ? { appliedBy: new Types.ObjectId(appliedBy) }
+            : {}),
+        },
+      },
+      { upsert: true },
+    );
+  }
+
+  return {
+    message:
+      updated.length > 0
+        ? `${chosen.value} applied to ${updated.length} IVR employee${updated.length === 1 ? '' : 's'}`
+        : 'No IVR employee could be updated on Smartflo',
+    number: { id: chosen.id, did: chosen.value, alias: chosen.label },
+    ...lastResult,
+    details: { updated, failed, notOnSmartflo },
+  };
+}
+
 async clickToCall(dto:any,user:any) {
   const lead = await this.leadModel.findOne({leadId:dto.leadId})
   if(!lead){
@@ -188,11 +412,12 @@ async clickToCall(dto:any,user:any) {
   if (destination.length !== 10) {
     throw new BadRequestException('This lead has no valid 10-digit mobile number');
   }
+  const callerId = await this.resolveCallerNumber(user?.userId);
   const response = await this.makeRequest2('POST', '/click_to_call', {
     async: 1,
     agent_number: Number(agent),
     destination_number: Number(destination),
-    caller_id: process.env.CALLERID,
+    ...(callerId ? { caller_id: callerId } : {}),
   });
   console.log("Click To Call Response:",response)
   await this.callLogModel.create({
@@ -224,11 +449,12 @@ async clickToCallEnrolled(
       'Your mobile number is not set on your user profile, so the call cannot be connected',
     );
   }
+  const callerId = await this.resolveCallerNumber(user?.userId);
   const response = await this.makeRequest2('POST', '/click_to_call', {
     async: 1,
     agent_number: Number(agent),
     destination_number: Number(destination),
-    caller_id: process.env.CALLERID,
+    ...(callerId ? { caller_id: callerId } : {}),
   });
   const call = await this.callLogModel.create({
     refId: response?.ref_id,
