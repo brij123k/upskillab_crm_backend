@@ -48,7 +48,7 @@ beforeAll(async () => {
     {} as any,
     m.LeadStage,
     m.LeadStageHistory,
-    { findOne: () => ({ lead: async () => null }) } as any, // IvrSetting
+    { findOne: () => ({ lean: async () => null }) } as any, // IvrSetting
   );
   backfill = new StageHistoryBackfillService(m.LeadStageHistory, m.LeadHistory, m.Lead, m.LeadStage);
 }, 120_000);

@@ -396,7 +396,13 @@ export class OrderFinancialService {
    * financial field; persist it with extractFinancialFields() after any
    * loan trackers have been created (then recalculate the mirror).
    */
-  prepareNewOrderFinancials(dto: any, finalFee: number, actorId?: string): any {
+  prepareNewOrderFinancials(
+    dto: any,
+    finalFee: number,
+    actorId?: string,
+    /** false for Registration orders: only the registration amount is taken yet. */
+    requireBalanced = true,
+  ): any {
     const ctx = { actorId, source: PaymentSource.MANUAL };
     const order: any = { finalFee, paymentMode: dto?.paymentMode };
 
@@ -454,7 +460,7 @@ export class OrderFinancialService {
     }
 
     recalculateOrderFinancials(order);
-    this.assertValid(order, true);
+    this.assertValid(order, requireBalanced);
     return order;
   }
 
@@ -537,6 +543,13 @@ export class OrderFinancialService {
       allowApproved?: boolean;
       /** Legacy single-object payload from an old client (mapped after upgrade). */
       legacyDto?: any;
+      /** false while the order is still a Registration (not balanced yet). */
+      requireBalanced?: boolean;
+      /**
+       * Registration -> Admission conversion: the counsellor completes the order
+       * like a new one, so raising the received amount needs no record_payment.
+       */
+      skipRecordCheck?: boolean;
     } = {},
   ) {
     return this.withConcurrencyRetry(() =>
@@ -617,11 +630,12 @@ export class OrderFinancialService {
         await this.syncLoanTrackers(order.loans || [], session);
 
         recalculateOrderFinancials(order);
-        this.assertValid(order, true);
+        this.assertValid(order, options.requireBalanced !== false);
 
         const revenueAfter = calculateActualRevenue(order).total;
         if (
           revenueAfter - revenueBefore > MONEY_EPSILON &&
+          !options.skipRecordCheck &&
           !this.canRecord(actor)
         ) {
           throw new ForbiddenException(
@@ -1099,12 +1113,16 @@ export class OrderFinancialService {
     const order = await this.loadOrder(orderId, session);
     const auditEntries = await this.ensureV2(order, session);
     recalculateOrderFinancials(order);
-    const errors = validateOrderFinancials(order, { requireBalanced: true });
+    // A registration is approved on its registration amount; the full fee is
+    // checked when it becomes the admission (approved again then).
+    const isRegistration = (order as any).orderType === 'Registration';
+    const errors = validateOrderFinancials(order, { requireBalanced: !isRegistration });
     if (errors.length) {
       throw new BadRequestException({
         success: false,
-        message:
-          'Order cannot be approved until its payment coverage plus credits equals finalFee',
+        message: isRegistration
+          ? 'Registration cannot be approved: its payment details have errors'
+          : 'Order cannot be approved until its payment coverage plus credits equals finalFee',
         errors,
       });
     }

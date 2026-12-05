@@ -85,6 +85,9 @@ import {
   verifyMigratedOrders,
 } from 'src/scripts/migrations/migrate-order-payments';
 import { PERMISSIONS } from 'src/common/constants/permissions.constant';
+import { OrderType } from 'src/schema/order_Management/order.schema';
+import { Target, TargetSchema } from 'src/schema/target.schema';
+import { OrderTargetReportService } from '../reports/order-target-report.service';
 
 // The real engine imports notification.schema.ts, whose enum-typed @Prop
 // cannot be reflected under ts-jest isolatedModules; a stub is injected below.
@@ -128,6 +131,9 @@ const userLogicStub: any = {
   getDirectUsersUnder: async () => [],
 };
 const activityStub: any = { log: async () => undefined };
+/** Lead history entries written by the order service. */
+const leadHistoryCalls: any[] = [];
+const leadHistoryStub: any = { log: async (d: any) => { leadHistoryCalls.push(d); return d; } };
 /** Emails sent by the invoice service. */
 const sentEmails: { to: string; subject: string; attachments?: any[] }[] = [];
 const emailStub: any = {
@@ -247,6 +253,7 @@ beforeAll(async () => {
     activityStub,
     financial,
     new OrderInvoiceService(m.Order, emailStub),
+    leadHistoryStub,
   );
   pendingCredits = new PendingCreditService(m.Order, userLogicStub);
   notificationCalls = [];
@@ -737,7 +744,7 @@ describe('two-step approval (manager, then admin) and invoice email', () => {
     expect(afterManager.managerApproved).toBe(true);
     expect(afterManager.Approved).toBe(false);
     expect(String((await m.Order.findById(id).lean() as any).managerApprovedBy)).toBe(BD);
-    await expect(orderService.managerApproveOrder(id, managerUser)).rejects.toThrow('already HR approved');
+    await expect(orderService.managerApproveOrder(id, managerUser)).rejects.toThrow('already manager approved');
 
     sentEmails.length = 0;
     await orderService.approveOrder(id, ADMIN);
@@ -2180,5 +2187,191 @@ describe('migration of legacy orders', () => {
     expect(loan.paymentSchemaVersion).toBeUndefined();
     expect(loan.loans).toBeUndefined();
     expect(loan.loanDetails.loanAmount).toBe(28000);
+  });
+});
+
+
+/* =========================================================================
+   REGISTRATION -> ADMISSION, LEAD HISTORY, TEAM TARGET REPORT
+   ========================================================================= */
+
+describe('registration orders become the admission in place', () => {
+  const created: any[] = [];
+  let leadId: number;
+  afterAll(async () => {
+    await m.Order.deleteMany({ _id: { $in: created } });
+    await m.Lead.collection.deleteMany({ leadId });
+  });
+
+  it('registration -> admission keeps the registration as history and logs the lead', async () => {
+    leadId = 990001;
+    await m.Lead.collection.updateOne(
+      { leadId },
+      { $set: { leadId, name: 'Reg Student', phone: '9123400001', email: 'reg.student@example.com' } },
+      { upsert: true },
+    );
+    leadHistoryCalls.length = 0;
+
+    // 1. Registration: only the registration amount, not balanced against the fee.
+    const reg: any = await orderService.createOrder(
+      baseOrderDto({
+        mobile: '9123400001',
+        email: 'reg.student@example.com',
+        orderType: OrderType.REGISTRATION,
+        registrationAmount: 5000,
+        registrationDate: '2025-06-10T06:00:00.000Z',
+        lumpsumPayments: [{ registrationAmount: 5000, paymentMode: 'UPI' }],
+      }) as any,
+      BD,
+    );
+    created.push(reg._id);
+    const id = reg._id.toString();
+    expect(reg.orderType).toBe(OrderType.REGISTRATION);
+    expect(reg.registrationAmount).toBe(5000);
+    expect(new Date(reg.registrationDate).toISOString()).toBe('2025-06-10T06:00:00.000Z');
+    expect(reg.leadId).toBe(leadId); // matched by mobile
+    expect(reg.lumpsumPayments).toHaveLength(1);
+    expect(reg.lumpsumPayments[0]).toMatchObject({ registrationAmount: 5000, amountReceived: 5000 });
+    expect(reg.paymentSummary.coverageStatus).toBe('UNDER_COVERED');
+    expect(leadHistoryCalls.at(-1)).toMatchObject({ leadId: String(leadId), actionType: 'order_log', changes: { event: 'registration' } });
+
+    // A registration is approved by the manager and admin on its registration amount.
+    const mgr: any = await orderService.managerApproveOrder(id, { userId: ADMIN, roleName: 'Admin', permissions: fullPermissions });
+    expect(mgr.managerApproved).toBe(true);
+    const regApproved: any = await orderService.approveOrder(id, ADMIN);
+    expect(regApproved.Approved).toBe(true);
+    // An approved registration is not editable, except to complete it as the admission.
+    await expect(orderService.update(id, { remarks: 'x' }, bdUser())).rejects.toThrow('Cannot update approved order');
+
+    // More than the fee, or nothing, is refused.
+    await expect(
+      orderService.createOrder(baseOrderDto({ orderType: OrderType.REGISTRATION, registrationAmount: 0 }) as any, BD),
+    ).rejects.toThrow('greater than 0');
+
+    // 2. The create form finds it by email (owner has access).
+    const found: any = await orderService.lookupStudentOrder({ email: 'REG.student@example.com' }, bdUser());
+    expect(found).toMatchObject({ found: true, accessible: true, orderType: OrderType.REGISTRATION, orderId: id, registrationAmount: 5000 });
+    const foreign: any = await orderService.lookupStudentOrder({ mobile: '+91 91234 00001' }, { ...bdUser(), userId: OTHER_BD });
+    expect(foreign).toMatchObject({ found: true, accessible: false });
+    expect(foreign.order).toBeUndefined();
+
+    // 3. Admission must be balanced…
+    const entryId = String(reg.lumpsumPayments[0]._id);
+    await expect(
+      orderService.update(id, { orderType: OrderType.ADMISSION, lumpsumPayments: [{ _id: entryId, amountReceived: 40000 }] }, bdUser()),
+    ).rejects.toMatchObject({ response: { message: 'Invalid order financials' } });
+    // …and works without record_payment (it completes the order like a create).
+    const adm: any = await orderService.update(
+      id,
+      {
+        orderType: OrderType.ADMISSION,
+        lumpsumPayments: [{ _id: entryId, amountReceived: 40000 }],
+        credits: [{ amount: 60000, dueDate: '2030-01-01', remarks: 'balance' }],
+      },
+      bdUser(),
+    );
+    expect(adm.orderType).toBe(OrderType.ADMISSION);
+    expect(adm.admissionDate).toBeTruthy();
+    expect(adm.registrationAmount).toBe(5000); // history kept
+    expect(new Date(adm.registrationDate).toISOString()).toBe('2025-06-10T06:00:00.000Z');
+    expect(adm.lumpsumPayments[0]).toMatchObject({ registrationAmount: 5000, amountReceived: 40000 });
+    expect(adm.paymentSummary.coverageStatus).toBe('BALANCED');
+    // The admission is approved again; the registration's approvals are kept.
+    expect(adm.Approved).toBe(false);
+    expect(adm.managerApproved).toBe(false);
+    expect(adm.registrationApproval).toMatchObject({ managerApproved: true, approved: true });
+    expect(adm.financialAuditLog.map((a: any) => a.action)).toEqual(
+      expect.arrayContaining(['ORDER_REGISTRATION_CREATED', 'ORDER_CONVERTED_TO_ADMISSION']),
+    );
+    expect(leadHistoryCalls.at(-1)).toMatchObject({ actionType: 'order_log', changes: { event: 'converted', orderType: 'Admission' } });
+
+    // Cannot go back.
+    await expect(orderService.update(id, { orderType: OrderType.REGISTRATION }, bdUser())).rejects.toThrow('cannot be changed back');
+    // Now it can be approved.
+    const approved: any = await orderService.approveOrder(id, ADMIN);
+    expect(approved.Approved).toBe(true);
+  });
+
+  it('team target report: registrations, admissions, booked / realised vs target', async () => {
+    const TargetModel = mongoose.models[Target.name] || mongoose.model(Target.name, TargetSchema);
+    const ProfileModel =
+      mongoose.models['Profile'] ||
+      mongoose.model('Profile', new mongoose.Schema({ userId: mongoose.Schema.Types.ObjectId, reportingSeniorId: mongoose.Schema.Types.ObjectId }));
+    const SENIOR = new Types.ObjectId();
+    const REPORT_BD = new Types.ObjectId();
+    const BDA_ROLE = new Types.ObjectId();
+    const LEAD_ROLE = new Types.ObjectId();
+    await m.Role.collection.insertMany([
+      { _id: BDA_ROLE, name: 'Report BDA', level: 91, permissions: [] },
+      { _id: LEAD_ROLE, name: 'Report Lead', level: 92, permissions: [] },
+    ]);
+    await m.User.collection.insertMany([
+      { _id: SENIOR, name: 'Dharam', status: 'active', isBlocked: false, role: LEAD_ROLE, employeeId: 880001, email: 'dharam@report.test', number: '9800000001' },
+      { _id: REPORT_BD, name: 'Tanu', status: 'active', isBlocked: false, role: BDA_ROLE, employeeId: 880002, email: 'tanu@report.test', number: '9800000002' },
+    ]);
+    await ProfileModel.create({ userId: REPORT_BD, reportingSeniorId: SENIOR });
+    await TargetModel.create({ userId: REPORT_BD, monthKey: '2025-03', targets: { revenue: 300000 } });
+
+    const day = (d: string) => new Date(`${d}T06:00:00.000Z`);
+    const counsellor = REPORT_BD.toString();
+    const mk = async (overrides: any) => {
+      const o: any = await orderService.createOrder(baseOrderDto(overrides) as any, counsellor);
+      created.push(o._id);
+      return o;
+    };
+    // March: one registration still open, two admissions (100k fee, 30k + 50k received).
+    await mk({ orderType: OrderType.REGISTRATION, registrationAmount: 5000, registrationDate: '2025-03-05T06:00:00.000Z', orderDate: day('2025-03-05') });
+    const a1 = await mk({ orderDate: day('2025-03-10'), lumpsumPayments: [{ registrationAmount: 30000, amountReceived: 30000 }], credits: [{ amount: 70000, dueDate: '2030-01-01', remarks: 'x' }] });
+    const a2 = await mk({ orderDate: day('2025-03-12'), lumpsumPayments: [{ registrationAmount: 50000, amountReceived: 50000 }], credits: [{ amount: 50000, dueDate: '2030-01-01', remarks: 'x' }] });
+    await m.Order.updateMany({ _id: { $in: [a1._id, a2._id] } }, { $set: { admissionDate: day('2025-03-12') } });
+    // February admission paid 9,500 in March ("till date realised in last month").
+    const feb = await mk({ orderDate: day('2025-02-20'), lumpsumPayments: [{ registrationAmount: 10000, amountReceived: 10000, paymentDate: '2025-02-20' }], credits: [{ amount: 90000, dueDate: '2030-01-01', remarks: 'x' }] });
+    await m.Order.updateOne(
+      { _id: feb._id },
+      { $set: { admissionDate: day('2025-02-20') }, $push: { 'lumpsumPayments.0.receipts': { amount: 9500, receivedAt: day('2025-03-03') } } as any },
+    );
+
+    const reportLogic: any = {
+      getUsersUnder: async (u: any) => (String(u?.userId) === SENIOR.toString() ? [{ _id: REPORT_BD }] : []),
+      getDirectUsersUnder: async (u: any) => (String(u?.userId) === SENIOR.toString() ? [{ _id: REPORT_BD }] : []),
+    };
+    const svc = new OrderTargetReportService(m.Order, TargetModel as any, ProfileModel as any, m.User, m.Role, reportLogic);
+    // Level 1 (BDA), own numbers.
+    const out: any = await svc.report({ month: '2025-03', level: 91 }, adminUser);
+    const row = out.rows.find((r: any) => r.userId === counsellor);
+    expect(row).toMatchObject({
+      teamName: 'Team Dharam',
+      roleName: 'Report BDA',
+      registrations: 3, // open registration + two direct admissions
+      admissions: 2,
+      target: 300000,
+      booked: 200000,
+      realised: 80000,
+      unrealised: 120000,
+      lastMonthRealised: 9500,
+      achievementPct: 26.67,
+    });
+    expect(out.rows.some((r: any) => r.userId === SENIOR.toString())).toBe(false); // other level
+    expect(out.remainingDays).toBe(0); // past month
+
+    // Senior's level with Team: the senior's row combines the team (targets too).
+    await TargetModel.create({ userId: SENIOR, monthKey: '2025-03', targets: { revenue: 100000 } });
+    const teamOut: any = await svc.report({ month: '2025-03', level: 92, team: 'true' }, adminUser);
+    expect(teamOut.rows.find((r: any) => r.userId === SENIOR.toString())).toMatchObject({
+      teamSize: 1,
+      members: 2,
+      target: 400000,
+      booked: 200000,
+      realised: 80000,
+      admissions: 2,
+      achievementPct: 20,
+    });
+    // Expanding the senior lists the direct team with the same columns.
+    const expanded: any = await svc.report({ month: '2025-03', level: 92, team: 'true', parentId: SENIOR.toString() }, adminUser);
+    expect(expanded.rows.map((r: any) => r.userId)).toEqual([counsellor]);
+    expect(expanded.rows[0]).toMatchObject({ target: 300000, realised: 80000 });
+
+    await m.User.collection.deleteMany({ _id: { $in: [SENIOR, REPORT_BD] } });
+    await m.Role.collection.deleteMany({ _id: { $in: [BDA_ROLE, LEAD_ROLE] } });
   });
 });

@@ -162,7 +162,7 @@ beforeAll(async () => {
     m.EnrolledLead,
     {} as any, // LeadStage (sales stage changes – not used here)
     {} as any, // LeadStageHistory
-    { findOne: () => ({ lead: async () => null }) } as any, // IvrSetting
+    { findOne: () => ({ lean: async () => null }) } as any, // IvrSetting
   );
   service = new EnrolledLeadService(
     m.EnrolledLead,

@@ -21,6 +21,11 @@ export enum OrderStatus {
   CANCELLED = 'Cancelled',
 }
 
+export enum OrderType {
+  REGISTRATION = 'Registration',
+  ADMISSION = 'Admission',
+}
+
 /** Version 2 = multi-source payment structure (arrays + credits). */
 export const CURRENT_PAYMENT_SCHEMA_VERSION = 2;
 
@@ -485,6 +490,27 @@ export class Order {
   registrationAmount: number;
 
   /**
+   * Registration = only the registration amount was taken (not balanced, cannot
+   * be approved yet). Admission = full order. A registration order is turned
+   * into the admission in place (email is unique, so it stays one record);
+   * registrationAmount / registrationDate keep the history. Missing = Admission.
+   */
+  @Prop({ enum: OrderType, default: OrderType.ADMISSION, index: true })
+  orderType: OrderType;
+
+  /** When the registration amount was paid. */
+  @Prop()
+  registrationDate?: Date;
+
+  /** When the order became an admission (create time for direct admissions). */
+  @Prop()
+  admissionDate?: Date;
+
+  /** Sales lead (Lead.leadId) the order was created from, for lead history. */
+  @Prop({ index: true })
+  leadId?: number;
+
+  /**
    * Primary payment mode. Single-source orders keep Loan/Lumpsum/Subscription;
    * multi-source orders use "Mixed". See paymentModes for every source.
    */
@@ -532,6 +558,19 @@ export class Order {
 
   @Prop({ type: Types.ObjectId, ref: 'User', required: false })
   managerApprovedBy?: Types.ObjectId;
+
+  /** Approvals given while the order was a Registration (kept when it becomes the admission). */
+  @Prop({ type: Object })
+  registrationApproval?: {
+    managerApproved?: boolean;
+    managerApprovedBy?: Types.ObjectId;
+    managerApprovedAt?: Date;
+    approved?: boolean;
+    approvedBy?: Types.ObjectId;
+    approvedAt?: Date;
+    invoiceNumber?: string;
+    invoiceSentAt?: Date;
+  };
 
   @Prop()
   managerApprovedAt?: Date;

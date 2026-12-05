@@ -244,7 +244,8 @@ export class OrderInvoiceService {
       // claim first so two concurrent approvals don't both send
       const invoiceNumber = invoiceNumberFor({ _id: orderId, approvedAt: new Date() });
       const claimed = await this.orderModel.findOneAndUpdate(
-        { _id: orderId, Approved: true, invoiceSentAt: { $exists: false } },
+        // invoiceSentAt null = never sent, or cleared when a registration became the admission
+        { _id: orderId, Approved: true, invoiceSentAt: null },
         { $set: { invoiceSentAt: new Date(), invoiceNumber } },
         { new: true },
       );

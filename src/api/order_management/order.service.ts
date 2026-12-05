@@ -9,7 +9,9 @@ import { hasPermission, isAdminUser } from 'src/common/utils/has-permission.util
 import { OrderInvoiceService } from './invoice/order-invoice.service';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { Order } from 'src/schema/order_Management/order.schema';
+import { Order, OrderStatus, OrderType } from 'src/schema/order_Management/order.schema';
+import { LeadHistoryLogic } from '../lead_management/lead-history/lead-history.logic';
+import { LeadActionType } from 'src/schema/lead_management/lead-history.schema';
 import { CreateOrderDto, UpdateOrderDto } from 'src/dto/order_management/create-order.dto';
 import { Pool } from 'src/schema/Pool.schema';
 import { LoanEmi } from 'src/schema/order_Management/loan-emi.schema';
@@ -55,6 +57,9 @@ const ORDER_PAYMENT_INPUT_KEYS = [
   'paymentMode',
 ];
 
+/** Order stage fields set only by the service (never copied from the request). */
+const ORDER_STAGE_KEYS = ['orderType', 'registrationAmount', 'registrationDate', 'admissionDate', 'leadId'];
+
 @Injectable()
 export class OrderService {
   constructor(
@@ -75,6 +80,7 @@ export class OrderService {
     private readonly userActivityLogic: UserActivityLogic,
     private readonly financialService: OrderFinancialService,
     private readonly invoiceService: OrderInvoiceService,
+    private readonly leadHistoryLogic: LeadHistoryLogic,
   ) { }
 
   private resolveLevel(level: any): number | null {
@@ -480,16 +486,58 @@ export class OrderService {
         finalFee += dto.GSTAmount;
       }
 
-      // 🔥 STEP 1: VALIDATE PAYMENT SOURCES + CREDITS (planned coverage + credits must equal finalFee)
+      // Registration: only the registration amount is taken now. It is kept as
+      // one lumpsum entry (registrationAmount) and the order is not balanced yet.
+      const isRegistration = dto.orderType === OrderType.REGISTRATION;
+      let financialDto: any = dto;
+      let registrationAmount: number | undefined;
+      let registrationDate: Date | undefined;
+      if (isRegistration) {
+        const first: any = (dto.lumpsumPayments || [])[0] || {};
+        registrationAmount = toMoney(dto.registrationAmount ?? first.registrationAmount);
+        if (!(registrationAmount > 0)) {
+          throw new BadRequestException('Registration amount must be greater than 0');
+        }
+        if (registrationAmount - toMoney(finalFee) > 0.01) {
+          throw new BadRequestException('Registration amount cannot be more than the final fee');
+        }
+        registrationDate = new Date(dto.registrationDate || first.paymentDate || dto.orderDate || Date.now());
+        if (Number.isNaN(registrationDate.getTime())) registrationDate = new Date();
+        financialDto = {
+          ...dto,
+          lumpsumPayments: [
+            {
+              registrationAmount,
+              amountReceived: registrationAmount,
+              paymentDate: registrationDate,
+              paymentMode: first.paymentMode,
+              transactionId: first.transactionId,
+              remarks: first.remarks || 'Registration amount',
+            },
+          ],
+          loans: [],
+          subscriptions: [],
+          credits: [],
+        };
+      }
+
+      // 🔥 STEP 1: VALIDATE PAYMENT SOURCES + CREDITS (planned coverage + credits must equal finalFee;
+      // a Registration only needs a valid registration entry)
       const financial = this.financialService.prepareNewOrderFinancials(
-        dto,
+        financialDto,
         finalFee,
         userId,
+        !isRegistration,
       );
 
+      const leadId = await this.resolveLeadId(dto.leadId, dto.mobile, dto.email);
+
       const base: Record<string, any> = { ...dto };
-      for (const key of [...ORDER_PAYMENT_INPUT_KEYS, ...PROTECTED_ORDER_KEYS]) {
+      for (const key of [...ORDER_PAYMENT_INPUT_KEYS, ...PROTECTED_ORDER_KEYS, ...ORDER_STAGE_KEYS]) {
         delete base[key];
+      }
+      if (!isRegistration && dto.registrationAmount !== undefined) {
+        base.registrationAmount = dto.registrationAmount;
       }
 
       // 🔥 STEP 2: CREATE ORDER (+ LOAN EMI TRACKERS) ATOMICALLY
@@ -502,6 +550,9 @@ export class OrderService {
           // reports match counsellorId as a string.
           counsellorId: userId,
           counsellorName: user.name,
+          orderType: isRegistration ? OrderType.REGISTRATION : OrderType.ADMISSION,
+          ...(isRegistration ? { registrationAmount, registrationDate } : { admissionDate: new Date() }),
+          ...(leadId ? { leadId } : {}),
         };
 
         await this.financialService.createLoanTrackers(
@@ -521,7 +572,7 @@ export class OrderService {
               ...this.financialService.extractFinancialFields(financial),
               financialAuditLog: [
                 {
-                  action: 'ORDER_CREATED',
+                  action: isRegistration ? 'ORDER_REGISTRATION_CREATED' : 'ORDER_CREATED',
                   entryType: 'order',
                   entryId: orderId.toString(),
                   after: { summary: financial.paymentSummary },
@@ -547,6 +598,8 @@ export class OrderService {
           order
         },
       });
+
+      await this.logOrderToLeadHistory(order, userId, isRegistration ? 'registration' : 'admission');
 
       return order;
     } catch (error: any) {
@@ -624,6 +677,9 @@ export class OrderService {
       ];
     }
     if (status) query.status = status;
+    // Registration = only the registration amount taken; Admission = everything else (older orders have no type).
+    if (filters.orderType === OrderType.REGISTRATION) query.orderType = OrderType.REGISTRATION;
+    else if (filters.orderType === OrderType.ADMISSION) query.orderType = { $ne: OrderType.REGISTRATION };
 
     /* ================= DATE FILTER ================= */
     // preset (today/week/month/year) or custom range; "to" is inclusive
@@ -684,7 +740,11 @@ export class OrderService {
     const actor = typeof user === 'string' ? { userId: user } : user;
     const existing = await this.orderModel.findById(id);
     if (!existing) throw new BadRequestException('Order not found');
-    if (existing.Approved) throw new BadRequestException('Cannot update approved order');
+    // An approved registration can still be completed as the admission (the
+    // admission then goes through manager + admin approval again).
+    const convertingApproved =
+      existing.orderType === OrderType.REGISTRATION && dto?.orderType === OrderType.ADMISSION;
+    if (existing.Approved && !convertingApproved) throw new BadRequestException('Cannot update approved order');
     await this.userActivityLogic.log({
       userId: actor?.userId,
       action: 'Order Updated',
@@ -696,6 +756,31 @@ export class OrderService {
     });
 
     const fields: Record<string, any> = { ...(dto || {}) };
+
+    // Registration -> Admission: same record (email is unique). The registration
+    // amount + date stay on the order and in the lumpsum entry as history.
+    const isRegistrationOrder = existing.orderType === OrderType.REGISTRATION;
+    const converting = isRegistrationOrder && fields.orderType === OrderType.ADMISSION;
+    if (!isRegistrationOrder && fields.orderType === OrderType.REGISTRATION) {
+      throw new BadRequestException('An admission order cannot be changed back to a registration');
+    }
+    const stageSet: Record<string, any> = {};
+    if (converting) {
+      stageSet.orderType = OrderType.ADMISSION;
+      stageSet.admissionDate = new Date();
+    } else if (isRegistrationOrder) {
+      const first: any = Array.isArray(fields.lumpsumPayments) ? fields.lumpsumPayments[0] : undefined;
+      const reg = fields.registrationAmount ?? first?.registrationAmount;
+      if (reg !== undefined) stageSet.registrationAmount = toMoney(reg);
+      if (fields.registrationDate) stageSet.registrationDate = new Date(fields.registrationDate);
+    }
+    if (!existing.leadId) {
+      const leadId = await this.resolveLeadId(fields.leadId, fields.mobile || existing.mobile, fields.email || existing.email);
+      if (leadId) stageSet.leadId = leadId;
+    }
+    for (const key of ORDER_STAGE_KEYS) delete fields[key];
+    Object.assign(fields, stageSet);
+
     const hasV2 = hasV2FinancialInput(fields);
     const hasLegacy = !hasV2 && hasLegacyFinancialInput(fields);
     const finalFeeChanged =
@@ -722,17 +807,183 @@ export class OrderService {
       delete fields[key];
     }
 
+    if (converting && (existing.Approved || existing.managerApproved)) {
+      // Keep the registration's approvals as history, then the admission is
+      // approved again by the manager and admin.
+      Object.assign(fields, {
+        registrationApproval: {
+          managerApproved: !!existing.managerApproved,
+          managerApprovedBy: existing.managerApprovedBy,
+          managerApprovedAt: existing.managerApprovedAt,
+          approved: !!existing.Approved,
+          approvedBy: existing.approvedBy,
+          approvedAt: existing.approvedAt,
+          invoiceNumber: existing.invoiceNumber,
+          invoiceSentAt: existing.invoiceSentAt,
+        },
+        // the admission's approval sends its own invoice
+        invoiceNumber: null,
+        invoiceSentAt: null,
+        Approved: false,
+        approvedBy: null,
+        approvedAt: null,
+        managerApproved: false,
+        managerApprovedBy: null,
+        managerApprovedAt: null,
+      });
+    }
+
+    if (converting && !(hasV2 || hasLegacy)) {
+      throw new BadRequestException('Add the admission payment details to convert this registration');
+    }
+
     if (hasV2 || hasLegacy || finalFeeChanged) {
       await this.financialService.updateFinancials(
         id,
         { ...patch, ...(newFinalFee !== undefined ? { finalFee: newFinalFee } : {}) },
         actor,
-        { extraSet: fields, legacyDto },
+        {
+          extraSet: fields,
+          legacyDto,
+          // A registration is not balanced until it becomes an admission.
+          requireBalanced: !isRegistrationOrder || converting,
+          skipRecordCheck: converting,
+          allowApproved: converting,
+        },
       );
-      return this.findById(id);
+      if (converting) {
+        await this.orderModel.updateOne(
+          { _id: id },
+          {
+            $push: {
+              financialAuditLog: {
+                action: 'ORDER_CONVERTED_TO_ADMISSION',
+                entryType: 'order',
+                entryId: id,
+                before: {
+                  orderType: OrderType.REGISTRATION,
+                  registrationAmount: existing.registrationAmount,
+                  registrationDate: existing.registrationDate,
+                },
+                after: { orderType: OrderType.ADMISSION },
+                performedBy: actor?.userId ? new Types.ObjectId(actor.userId) : undefined,
+                source: 'API',
+                performedAt: new Date(),
+              },
+            },
+          },
+        );
+      }
+      const updated: any = await this.findById(id);
+      await this.logOrderToLeadHistory(updated, actor?.userId, converting ? 'converted' : 'updated');
+      return updated;
     }
 
     return this.orderModel.findByIdAndUpdate(id, fields, { new: true });
+  }
+
+  /** Completes a Registration as the admission (see update()). */
+  async convertToAdmission(id: string, dto: any, user: any) {
+    const existing: any = await this.orderModel.findById(id).select('orderType').lean();
+    if (!existing) throw new NotFoundException('Order not found');
+    if (existing.orderType !== OrderType.REGISTRATION) {
+      throw new BadRequestException('This order is already an admission');
+    }
+    return this.update(id, { ...(dto || {}), orderType: OrderType.ADMISSION }, user);
+  }
+
+  /**
+   * Existing order of a student (by email, mobile or lead) for the create form:
+   * a Registration is completed as the admission; an Admission already exists.
+   */
+  async lookupStudentOrder(query: { email?: string; mobile?: string; leadId?: any }, user: any) {
+    const or: any[] = [];
+    const email = String(query.email || '').trim();
+    if (email) or.push({ email: { $regex: `^${email.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } });
+    const mobile = String(query.mobile || '').replace(/\D/g, '').slice(-10);
+    if (mobile.length === 10) or.push({ mobile: { $regex: `${mobile}$` } });
+    const leadId = Number(query.leadId);
+    if (Number.isFinite(leadId) && leadId > 0) or.push({ leadId });
+    if (!or.length) return { found: false };
+
+    const orders: any[] = await this.orderModel
+      .find({ $or: or, status: { $ne: OrderStatus.CANCELLED } })
+      .select('_id orderType counsellorId counsellorName studentName email mobile registrationAmount registrationDate Approved orderDate')
+      .sort({ createdAt: -1 })
+      .lean();
+    if (!orders.length) return { found: false };
+    const order =
+      orders.find((o) => o.orderType === OrderType.REGISTRATION) || orders[0];
+    const orderType = order.orderType || OrderType.ADMISSION;
+
+    let accessible = isAdminUser(user);
+    if (!accessible) {
+      const allowed = await this.getUserAndSubordinateIds(String(user?.userId));
+      accessible = allowed.includes(String(order.counsellorId));
+    }
+    return {
+      found: true,
+      accessible,
+      orderType,
+      orderId: String(order._id),
+      counsellorName: order.counsellorName,
+      studentName: order.studentName,
+      registrationAmount: order.registrationAmount || 0,
+      registrationDate: order.registrationDate || order.orderDate,
+      order: accessible ? await this.findById(String(order._id)) : undefined,
+    };
+  }
+
+  /** Lead.leadId for an order: the one sent, else the lead with the same mobile/email. */
+  private async resolveLeadId(leadId?: any, mobile?: string, email?: string): Promise<number | undefined> {
+    const n = Number(leadId);
+    if (Number.isFinite(n) && n > 0) {
+      const exists = await this.leadModel.exists({ leadId: n });
+      if (exists) return n;
+    }
+    const phone = String(mobile || '').replace(/\D/g, '').slice(-10);
+    const or: any[] = [];
+    if (phone.length === 10) or.push({ phone: { $regex: `${phone}$` } });
+    const mail = String(email || '').trim();
+    if (mail) or.push({ email: { $regex: `^${mail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } });
+    if (!or.length) return undefined;
+    const lead: any = await this.leadModel.findOne({ $or: or }).select('leadId').sort({ createdAt: -1 }).lean();
+    return lead?.leadId ? Number(lead.leadId) : undefined;
+  }
+
+  /** Order step in the lead's history (registration, admission, conversion, payment update). */
+  private async logOrderToLeadHistory(
+    order: any,
+    actorId: string | undefined,
+    event: 'registration' | 'admission' | 'converted' | 'updated',
+  ) {
+    try {
+      if (!order?.leadId || !actorId) return;
+      const summary = order.paymentSummary || {};
+      await this.leadHistoryLogic.log({
+        leadId: String(order.leadId),
+        actionType: LeadActionType.ORDER_LOG,
+        actionBy: String(actorId),
+        changes: {
+          event,
+          orderId: String(order._id),
+          orderType: order.orderType || OrderType.ADMISSION,
+          studentName: order.studentName,
+          courseName: order.courseName,
+          finalFee: order.finalFee,
+          registrationAmount: order.registrationAmount || 0,
+          registrationDate: order.registrationDate,
+          admissionDate: order.admissionDate,
+          amountReceived: summary.actualReceivedRevenue ?? summary.lumpsumReceived ?? 0,
+          paymentModes: order.paymentModes || (order.paymentMode ? [order.paymentMode] : []),
+          counsellorName: order.counsellorName || order.counsellorId?.name,
+        },
+        reason: order.remarks,
+      });
+    } catch (error) {
+      // History is informational – never fail the order because of it.
+      console.error('Order lead history failed', error);
+    }
   }
 
   /** PATCH /order/:id/financials – add/update payment entries and credits. */
@@ -813,10 +1064,10 @@ export class OrderService {
    */
   async managerApproveOrder(id: string, user: any) {
     if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid order id');
-    const order: any = await this.orderModel.findById(id).select('counsellorId Approved managerApproved').lean();
+    const order: any = await this.orderModel.findById(id).select('counsellorId Approved managerApproved orderType').lean();
     if (!order) throw new NotFoundException('Order not found');
     if (order.Approved) throw new BadRequestException('This order is already approved by admin');
-    if (order.managerApproved) throw new BadRequestException('This order is already HR approved');
+    if (order.managerApproved) throw new BadRequestException('This order is already manager approved');
 
     const userId = String(user?.userId || '');
     if (!isAdminUser(user)) {
@@ -855,9 +1106,9 @@ export class OrderService {
     );
     await this.userActivityLogic.log({
       userId,
-      action: 'Order HR Approved',
+      action: 'Order Manager Approved',
       referenceType: 'ORDER',
-      meta: { message: 'Order approved by HR', orderId: id },
+      meta: { message: 'Order approved by manager', orderId: id },
     });
     return this.findById(id);
   }

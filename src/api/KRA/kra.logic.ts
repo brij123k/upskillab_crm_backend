@@ -6,6 +6,37 @@ import { CallLog } from 'src/schema/call-log.schema';
 import { User } from 'src/schema/user.schema';
 import { AttendanceStatus } from 'src/schema/attendance.schema';
 import { KraData } from './kra.data';
+import { KRA_LEVEL_STATUSES, KRA_METRICS, KraCriterion, KraLevel, KraMetricKey } from 'src/schema/kra.schema';
+
+const METRIC_LABELS: Record<KraMetricKey, string> = {
+  answeredCalls: 'Answered Calls',
+  talkTime: 'Talk Time',
+  dialCalls: 'Dial Calls',
+  bookings: 'Bookings',
+  demoConducts: 'Demo Conducts',
+};
+const METRIC_SHORT: Record<KraMetricKey, string> = {
+  answeredCalls: 'AC',
+  talkTime: 'TT',
+  dialCalls: 'DC',
+  bookings: 'BK',
+  demoConducts: 'DM',
+};
+const STATUS_LABELS: Record<string, string> = {
+  present: 'Present',
+  half_day: 'Half Day',
+  late: 'Late',
+  other: 'Other',
+  absent: 'Absent',
+};
+/** Old fixed fields: [metric, field suffix]. */
+const LEGACY_FIELDS: [KraMetricKey, string][] = [
+  ['answeredCalls', 'AnsweredCalls'],
+  ['talkTime', 'TalkTime'],
+  ['dialCalls', 'DialCalls'],
+  ['bookings', 'Bookings'],
+  ['demoConducts', 'DemoConducts'],
+];
 import { LeadStageHistoryService } from '../lead_management/LeadStageHistory/LeadStageHistory.service';
 
 type KraMetrics = {
@@ -42,53 +73,81 @@ export class KraLogic {
     return String(value || '').trim().toLowerCase();
   }
 
-  private buildReason(
-    label: 'full_day' | 'half_day' | 'absent' | 'no_kra',
-    thresholds: any,
-    metrics: KraMetrics,
-  ) {
-    if (label === 'no_kra') {
-      return 'KRA not configured for this role';
-    }
+  /* ---------------- levels ---------------- */
 
-    const parts: string[] = [];
-
-    if (metrics.answeredCalls < thresholds.answeredCalls) {
-      parts.push(`answered calls ${metrics.answeredCalls}/${thresholds.answeredCalls}`);
+  /** Checks and cleans levels sent by the admin screen. */
+  private normalizeLevels(input: any): KraLevel[] {
+    if (!Array.isArray(input) || !input.length) {
+      throw new BadRequestException('Add at least one attendance level');
     }
-    if (metrics.talkTime < thresholds.talkTime) {
-      parts.push(`talk time ${metrics.talkTime}/${thresholds.talkTime}`);
-    }
-    if (metrics.dialCalls < thresholds.dialCalls) {
-      parts.push(`dial calls ${metrics.dialCalls}/${thresholds.dialCalls}`);
-    }
-    if (metrics.bookings < thresholds.bookings) {
-      parts.push(`bookings ${metrics.bookings}/${thresholds.bookings}`);
-    }
-    if (metrics.demoConducts < thresholds.demoConducts) {
-      parts.push(`demo conducts ${metrics.demoConducts}/${thresholds.demoConducts}`);
-    }
-
-    if (!parts.length) {
-      return `${label === 'full_day' ? 'Full day' : 'Half day'} criteria met`;
-    }
-
-    return `${label === 'full_day' ? 'Full day' : 'Half day'} criteria not met: ${parts.join(', ')}`;
+    return input.map((raw: any, i: number) => {
+      const status = String(raw?.status || '').trim();
+      if (!(KRA_LEVEL_STATUSES as readonly string[]).includes(status)) {
+        throw new BadRequestException(`Level ${i + 1}: choose a valid attendance status`);
+      }
+      const criteria = (Array.isArray(raw?.criteria) ? raw.criteria : []).map((c: any, j: number) => {
+        const metric = String(c?.metric || '');
+        if (!(KRA_METRICS as readonly string[]).includes(metric)) {
+          throw new BadRequestException(`Level ${i + 1}, criterion ${j + 1}: choose a metric`);
+        }
+        const min = Number(c?.min);
+        if (!Number.isFinite(min) || min < 0) {
+          throw new BadRequestException(`Level ${i + 1}, ${METRIC_LABELS[metric as KraMetricKey]}: enter a value of 0 or more`);
+        }
+        return { metric: metric as KraMetricKey, min };
+      });
+      const seen = new Set<string>();
+      for (const c of criteria) {
+        if (seen.has(c.metric)) {
+          throw new BadRequestException(`Level ${i + 1}: ${METRIC_LABELS[c.metric]} is added twice`);
+        }
+        seen.add(c.metric);
+      }
+      return {
+        name: String(raw?.name || '').trim() || STATUS_LABELS[status] || status,
+        status,
+        match: raw?.match === 'any' ? 'any' : 'all',
+        criteria,
+      } as KraLevel;
+    });
   }
 
-  private isMeetingThresholds(metrics: KraMetrics, thresholds: KraMetrics) {
-    return (
-      metrics.answeredCalls >= thresholds.answeredCalls &&
-      metrics.talkTime >= thresholds.talkTime &&
-      metrics.dialCalls >= thresholds.dialCalls &&
-      metrics.bookings >= thresholds.bookings &&
-      metrics.demoConducts >= thresholds.demoConducts
-    );
+  private normalizeFallback(value: any) {
+    const v = String(value || 'absent');
+    return (KRA_LEVEL_STATUSES as readonly string[]).includes(v) ? v : 'absent';
+  }
+
+  /** Levels of a KRA; old KRAs (full / half day fields) become two levels. */
+  levelsOf(kra: any): KraLevel[] {
+    if (Array.isArray(kra?.levels) && kra.levels.length) return kra.levels;
+    const legacy = (prefix: 'fullDay' | 'halfDay'): KraCriterion[] =>
+      LEGACY_FIELDS.map(([metric, suffix]) => ({ metric, min: Number(kra?.[`${prefix}${suffix}`] || 0) })).filter(
+        (c) => c.min > 0,
+      );
+    return [
+      { name: 'Full Day', status: 'present', match: 'all', criteria: legacy('fullDay') },
+      { name: 'Half Day', status: 'half_day', match: 'all', criteria: legacy('halfDay') },
+    ];
+  }
+
+  private checkLevel(level: KraLevel, metrics: KraMetrics) {
+    const results = (level.criteria || []).map((c) => {
+      const actual = Number(metrics[c.metric] || 0);
+      return { metric: c.metric, label: METRIC_LABELS[c.metric], short: METRIC_SHORT[c.metric], min: c.min, actual, met: actual >= c.min };
+    });
+    const met = !results.length || (level.match === 'any' ? results.some((r) => r.met) : results.every((r) => r.met));
+    return { met, results };
   }
 
   async createOrUpdate(dto: any) {
     if (!dto?.roleId) {
       throw new BadRequestException('roleId is required');
+    }
+    if (dto.levels !== undefined) {
+      return this.data.upsertByRoleId(dto.roleId, {
+        levels: this.normalizeLevels(dto.levels),
+        fallbackStatus: this.normalizeFallback(dto.fallbackStatus),
+      });
     }
 
     return this.data.upsertByRoleId(dto.roleId, {
@@ -139,6 +198,8 @@ export class KraLogic {
         payload[field] = field === 'roleId' ? dto[field] : Number(dto[field]);
       }
     }
+    if (dto.levels !== undefined) payload.levels = this.normalizeLevels(dto.levels);
+    if (dto.fallbackStatus !== undefined) payload.fallbackStatus = this.normalizeFallback(dto.fallbackStatus);
 
     return this.data.update(id, payload);
   }
@@ -247,7 +308,7 @@ export class KraLogic {
     const endDate = this.endOfDay(date);
     const metrics = await this.getMetrics(userId, startDate, endDate);
     console.log('Metrics:', metrics);
-    const kra = roleId ? await this.data.findByRoleId(roleId) : null;
+    const kra: any = roleId ? await this.data.findByRoleId(roleId) : null;
 
     if (!roleId || !kra) {
       return {
@@ -257,64 +318,46 @@ export class KraLogic {
         appliedCriteria: 'none',
         metrics,
         thresholds: null,
-        reason: this.buildReason('no_kra', null, metrics),
+        reason: 'KRA not configured for this role',
         startDate,
         endDate,
       };
     }
 
-    const fullThresholds: KraMetrics = {
-      answeredCalls: Number(kra.fullDayAnsweredCalls || 0),
-      talkTime: Number(kra.fullDayTalkTime || 0),
-      dialCalls: Number(kra.fullDayDialCalls || 0),
-      bookings: Number(kra.fullDayBookings || 0),
-      demoConducts: Number(kra.fullDayDemoConducts || 0),
-    };
+    // Levels are checked top to bottom; the first one met gives the status.
+    const levels = this.levelsOf(kra);
+    const checked = levels.map((level) => ({ level, ...this.checkLevel(level, metrics) }));
+    const hit = checked.find((c) => c.met);
+    const shown = hit || checked[checked.length - 1];
+    const thresholds = shown
+      ? Object.fromEntries(shown.level.criteria.map((c) => [c.metric, c.min]))
+      : null;
 
-    const halfThresholds: KraMetrics = {
-      answeredCalls: Number(kra.halfDayAnsweredCalls || 0),
-      talkTime: Number(kra.halfDayTalkTime || 0),
-      dialCalls: Number(kra.halfDayDialCalls || 0),
-      bookings: Number(kra.halfDayBookings || 0),
-      demoConducts: Number(kra.halfDayDemoConducts || 0),
-    };
-
-    if (this.isMeetingThresholds(metrics, fullThresholds)) {
-      return {
-        roleId,
-        userId,
-        status: AttendanceStatus.PRESENT,
-        appliedCriteria: 'full_day',
-        metrics,
-        thresholds: fullThresholds,
-        reason: this.buildReason('full_day', fullThresholds, metrics),
-        startDate,
-        endDate,
-      };
-    }
-
-    if (this.isMeetingThresholds(metrics, halfThresholds)) {
-      return {
-        roleId,
-        userId,
-        status: AttendanceStatus.HALF_DAY,
-        appliedCriteria: 'half_day',
-        metrics,
-        thresholds: halfThresholds,
-        reason: this.buildReason('half_day', halfThresholds, metrics),
-        startDate,
-        endDate,
-      };
+    let reason: string;
+    if (hit) {
+      reason = hit.results.length
+        ? `${hit.level.name} criteria met: ${hit.results.map((r) => `${r.short} ${r.actual}/${r.min}`).join(', ')}`
+        : `${hit.level.name} (no criteria)`;
+    } else {
+      const missed = (shown?.results || []).filter((r) => !r.met);
+      reason = `No level met${shown ? ` – ${shown.level.name} needs ${missed.map((r) => `${r.short} ${r.actual}/${r.min}`).join(', ')}` : ''}`;
     }
 
     return {
       roleId,
       userId,
-      status: AttendanceStatus.ABSENT,
-      appliedCriteria: 'none',
+      status: (hit ? hit.level.status : this.normalizeFallback(kra.fallbackStatus)) as AttendanceStatus,
+      appliedCriteria: hit ? hit.level.name : 'none',
       metrics,
-      thresholds: halfThresholds,
-      reason: this.buildReason('absent', halfThresholds, metrics),
+      thresholds,
+      levels: checked.map((c) => ({
+        name: c.level.name,
+        status: c.level.status,
+        match: c.level.match,
+        met: c.met,
+        criteria: c.results,
+      })),
+      reason,
       startDate,
       endDate,
     };

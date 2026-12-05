@@ -8,7 +8,7 @@ import {
   IsObject,
   IsBoolean,
 } from 'class-validator';
-import { PaymentMode } from 'src/schema/order_Management/order.schema';
+import { OrderType, PaymentMode } from 'src/schema/order_Management/order.schema';
 import { OrderPaymentSourcesDto } from './order-payment.dto';
 
 /**
@@ -124,6 +124,34 @@ export class CreateOrderDto extends OrderPaymentSourcesDto {
   @IsObject()
   @IsOptional()
   lumpsumDetails?: any;
+
+  /**
+   * Registration: only the registration amount is taken now (one lumpsum
+   * entry, not balanced against the fee). Admission (default): full order.
+   * On update, sending Admission for a Registration order converts it.
+   */
+  @ApiPropertyOptional({ enum: OrderType })
+  @IsOptional()
+  @IsEnum(OrderType)
+  orderType?: OrderType;
+
+  /** Registration amount (Registration orders). */
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  registrationAmount?: number;
+
+  /** Date the registration amount was paid (Registration orders). */
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsDateString()
+  registrationDate?: string;
+
+  /** Sales lead (Lead.leadId) the order is created from – logged in lead history. */
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  leadId?: number;
 }
 
 import { PartialType } from '@nestjs/swagger';

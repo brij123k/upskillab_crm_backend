@@ -42,6 +42,10 @@ import { OrderFinancialModule } from './financial/order-financial.module';
 import { PendingCreditService } from './credits/pending-credit.service';
 import { PendingCreditNotificationService } from './credits/pending-credit-notification.service';
 import { OrderInvoiceService } from './invoice/order-invoice.service';
+import { LeadHistoryModule } from '../lead_management/lead-history/lead-history.module';
+import { Target, TargetSchema } from 'src/schema/target.schema';
+import { Profile, ProfileSchema } from 'src/schema/profile.schema';
+import { OrderTargetReportService } from './reports/order-target-report.service';
 @Module({
   imports: [
     UserModule,
@@ -59,7 +63,10 @@ import { OrderInvoiceService } from './invoice/order-invoice.service';
       { name: LeadStageHistory.name, schema: LeadStageHistorySchema },
       { name: CreditNotificationLog.name, schema: CreditNotificationLogSchema },
       { name: CreditNotificationRun.name, schema: CreditNotificationRunSchema },
+      { name: Target.name, schema: TargetSchema },
+      { name: Profile.name, schema: ProfileSchema },
     ]),
+    LeadHistoryModule,
     UserActivityModule,
     NotificationModule,
     OrderFinancialModule,
@@ -71,6 +78,7 @@ import { OrderInvoiceService } from './invoice/order-invoice.service';
     PendingCreditService,
     PendingCreditNotificationService,
     OrderInvoiceService,
+    OrderTargetReportService,
   ],
   exports: [OrderService, EmiCronService, OrderFinancialModule],
 })

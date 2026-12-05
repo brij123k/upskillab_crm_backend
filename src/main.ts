@@ -6,6 +6,7 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
 import { BadRequestException, ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { SchedulerRegistry } from '@nestjs/schedule';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, {
@@ -76,6 +77,17 @@ async function bootstrap() {
   SwaggerModule.setup('swagger', app, document);
 
 app.enableCors();
+
+  // DISABLE_CRONS=true: a local copy that shares the live database must not run
+  // scheduled jobs (call reminders, auto-assign, EMI / credit notifications, sync).
+  if (process.env.DISABLE_CRONS === 'true') {
+    await app.init(); // registers every @Cron and dynamic job…
+    const registry = app.get(SchedulerRegistry);
+    for (const [name, job] of registry.getCronJobs()) {
+      job.stop(); // …then stops them before the server takes requests
+      console.log(`[DISABLE_CRONS] stopped cron job "${name}"`);
+    }
+  }
   await app.listen(process.env.PORT ?? 3000);
 }
 

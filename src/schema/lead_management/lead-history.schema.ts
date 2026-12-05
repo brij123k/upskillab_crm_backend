@@ -17,7 +17,9 @@ export enum LeadActionType {
   MEET_LOG_FEEDBACK = 'meet_log_feedback',
   LEAD_SCHEDULE = 'lead_schedule',
   INTERACTION_LOG='intraction Log',
-  PAYMENTLOG='payment Log'
+  PAYMENTLOG='payment Log',
+  /** Order created / converted from registration to admission / payments updated. */
+  ORDER_LOG = 'order_log',
 }
 
 @Schema({ timestamps: true })

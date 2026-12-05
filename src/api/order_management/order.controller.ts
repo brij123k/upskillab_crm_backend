@@ -30,6 +30,7 @@ import {
 } from 'src/dto/order_management/order-payment.dto';
 import { PendingCreditService } from './credits/pending-credit.service';
 import { PendingCreditNotificationService } from './credits/pending-credit-notification.service';
+import { OrderTargetReportService } from './reports/order-target-report.service';
 @ApiTags('Order')
 @Controller('order')
 export class OrderController {
@@ -37,7 +38,34 @@ export class OrderController {
         private readonly service: OrderService,
         private readonly pendingCreditService: PendingCreditService,
         private readonly pendingCreditNotifications: PendingCreditNotificationService,
+        private readonly targetReport: OrderTargetReportService,
     ) { }
+
+    /**
+     * Existing order of a student for the create form (by email / mobile / lead):
+     * a Registration is opened as the admission, an Admission is reported.
+     * Declared before ':id' so "lookup" is not read as an order id.
+     */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Get('lookup/student')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.CREATE)
+    lookupStudent(@Query() query: any, @Req() req: any) {
+        return this.service.lookupStudentOrder(query, req.user);
+    }
+
+    /**
+     * Team-wise order report for a month: registrations, admissions, booked /
+     * realised / unrealised revenue vs the monthly revenue target (Targets).
+     * Non-admins see themselves and the people under them.
+     */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Get('report/target-achievement')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.READ)
+    targetAchievementReport(@Query() query: any, @Req() req: any) {
+        return this.targetReport.report(query, req.user);
+    }
 
     @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
     @Roles('Admin', 'bd')
@@ -81,6 +109,19 @@ export class OrderController {
     )
     update(@Param('id') id: string, @Body() dto: UpdateOrderDto, @Req() req: any) {
         return this.service.update(id, dto, req.user);
+    }
+
+    /**
+     * Registration -> Admission from the create form (same record; email is
+     * unique). Needs create permission and access to the order (own / team).
+     */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Post(':id/admission')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.CREATE)
+    async convertToAdmission(@Param('id') id: string, @Body() dto: UpdateOrderDto, @Req() req: any) {
+        await this.service.assertOrderAccess(id, req.user);
+        return this.service.convertToAdmission(id, dto, req.user);
     }
 
     // ================= PAYMENT SOURCES & CREDITS =================
@@ -218,14 +259,14 @@ export class OrderController {
     ) {
         // Final approval is the Admin's step; other approvers use the HR approval.
         if (!isAdminUser(req.user) && !req.user?.isSuperAdmin) {
-            throw new ForbiddenException('Only an admin can give the final approval. Use HR approval instead.');
+            throw new ForbiddenException('Only an admin can give the final approval. Use manager approval instead.');
         }
         const approvedBy = req.user.userId;
         return this.service.approveOrder(id, approvedBy);
     }
 
     /**
-     * HR (first-level) approval by a senior of the order's creator – anyone with
+     * Manager (first-level) approval by a senior of the order's creator who has
      * orders:approve or orders:manager_approve. Admin approval is still required.
      */
     @UseGuards(JwtAuthGuard, RoleGuard)
