@@ -11,6 +11,9 @@ import { Target } from 'src/schema/target.schema';
 import { Profile } from 'src/schema/profile.schema';
 import { User } from 'src/schema/user.schema';
 import { Role } from 'src/schema/role.schema';
+import { Lead } from 'src/schema/lead_management/lead.schema';
+import { LeadStage } from 'src/schema/lead_management/lead-stage.schema';
+import { LeadStageHistory } from 'src/schema/lead_management/LeadStageHistory.schema';
 import { UserLogic } from '../../user/user.logic';
 import { isAdminUser } from 'src/common/utils/has-permission.util';
 import {
@@ -27,26 +30,34 @@ const ALL_STATUSES = ['active', 'inactive', 'probation', 'resigned'];
 
 /**
  * Level-wise monthly order report (the "Team <senior>" sheet), shown the same
- * way as the other level-wise reports:
+ * way as the other level-wise reports. Counts come from the Leads section,
+ * money from approved orders only.
  *
- *  level     – rows are the active employees whose role has this level.
- *  team      – each row is the person + everyone under them combined
+ *  level     - rows are the active employees whose role has this level.
+ *  team      - each row is the person + everyone under them combined
  *              (targets included); a row can be expanded (parentId) to list
  *              its direct team with the same columns.
- *  parentId  – rows are the direct reports of this person.
+ *  parentId  - rows are the direct reports of this person.
  *
- *  Registration   – orders whose registration fell in the month (registration
- *                   date, or the order date for direct admissions).
- *  Adm Done       – orders that became an admission in the month.
- *  Monthly Target – Targets → revenue for the month.
- *  Booked         – final fee of those admissions.
- *  Realised       – money received so far on those admissions (loans count
- *                   when disbursed, same rule as the other reports).
- *  Unrealised     – booked − realised.
- *  Till date realised in last month – money received this month (till today)
- *                   on admissions booked in the previous month.
- *  Achievement %  – realised / target.
- *  Per day needed – (target − realised) / remaining days (UI can change the days).
+ *  Registration   - leads first moved to "Registration Done" this month (by
+ *                   this person) that had not reached "Admission Done" by the
+ *                   end of the month (those count only as admissions).
+ *  Adm Done       - leads first moved to "Admission Done" this month.
+ *  Monthly Target - Targets -> revenue for the month.
+ *  Every approved order counts, whatever its payment status (Fully / Partially Paid).
+ *  Booked         - full final fee of the approved orders of the month: registrations
+ *                   (registration date in the month, not admitted the same month) and
+ *                   admissions (admission date in the month). An admission whose
+ *                   registration was already booked in an earlier month is not booked again.
+ *  Realised       - every rupee realised this month:
+ *                   - registrations: whatever has been received on them (0, the
+ *                     registration amount or more), up to the end of the month,
+ *                   - admissions: money received from the 1st (a registration paid
+ *                     in an earlier month is not counted again),
+ *                   - money received this month on last month's admissions.
+ *  Unrealised     - final fee - everything received, on this month's orders.
+ *  Till date realised in last month - the last part of Realised, also shown alone.
+ *  Achievement %  - realised / target.
  */
 @Injectable()
 export class OrderTargetReportService {
@@ -57,130 +68,41 @@ export class OrderTargetReportService {
     @InjectModel(User.name) private readonly userModel: Model<User>,
     @InjectModel(Role.name) private readonly roleModel: Model<Role>,
     private readonly userLogic: UserLogic,
+    @InjectModel(LeadStageHistory.name) private readonly stageHistoryModel: Model<LeadStageHistory>,
+    @InjectModel(Lead.name) private readonly leadModel: Model<Lead>,
+    @InjectModel(LeadStage.name) private readonly leadStageModel: Model<LeadStage>,
   ) {}
 
   async report(query: any, user: any) {
-    const tz = getBusinessTimezone();
-    const now = new Date();
-    const todayKey = toDateKey(now, tz);
-    const monthKey = /^\d{4}-\d{2}$/.test(String(query?.month || ''))
-      ? String(query.month)
-      : todayKey.slice(0, 7);
-    const teamMode = query?.team === true || query?.team === 'true';
-    const parentId = query?.parentId ? String(query.parentId) : '';
-    const levelNumber = Number(query?.level ?? 1);
-    const level = Number.isFinite(levelNumber) ? levelNumber : 1;
-
-    const [y, m] = monthKey.split('-').map(Number);
-    const prevKey = monthKeyOf(y, m - 1);
-    const nextKey = monthKeyOf(y, m + 1);
-    const start = startOfDayInTimezone(`${monthKey}-01`, tz);
-    const end = startOfDayInTimezone(`${nextKey}-01`, tz);
-    const prevStart = startOfDayInTimezone(`${prevKey}-01`, tz);
-    const totalDays = new Date(Date.UTC(y, m, 0)).getUTCDate();
-    const currentMonthKey = todayKey.slice(0, 7);
-    const remainingDays =
-      monthKey === currentMonthKey
-        ? totalDays - Number(todayKey.slice(8, 10)) + 1
-        : monthKey > currentMonthKey
-          ? totalDays
-          : 0;
-    // "Till date": this month's collections stop at now for the current month.
-    const collectedUntil = end.getTime() < now.getTime() ? end : now;
-
-    const base = {
-      month: monthKey,
-      monthLabel: monthLabel(monthKey),
-      previousMonth: prevKey,
-      previousMonthLabel: monthLabel(prevKey),
-      today: todayKey,
-      totalDays,
-      remainingDays,
-      level,
-      team: teamMode,
-      parentId: parentId || null,
-    };
-
-    /* ---------------- scope (admins: everyone; others: self + under) ---------------- */
-    const scope: Set<string> | null = isAdminUser(user) ? null : await this.scopeIds(user);
-    if (parentId && scope && !scope.has(parentId)) {
-      throw new ForbiddenException('You can only see your own team');
-    }
-
-    /* ---------------- rows: level users, or a person's direct team ---------------- */
-    let roots: any[];
-    if (parentId) {
-      roots = (await this.directReports(parentId)).filter((u) => !scope || scope.has(String(u._id)));
-    } else {
-      roots = await this.usersAtLevel(level);
-      if (scope) roots = roots.filter((u) => scope.has(String(u._id)));
-    }
-    if (!roots.length) return { ...base, rows: [], totals: totalsOf([], remainingDays) };
-
-    // Team mode: a row = the person + everyone under them.
-    const membersOf = new Map<string, string[]>();
-    const teamSizeOf = new Map<string, number>();
-    await Promise.all(
-      roots.map(async (r) => {
-        const id = String(r._id);
-        if (!teamMode) {
-          membersOf.set(id, [id]);
-          return;
-        }
-        const [subtree, direct] = await Promise.all([this.subtreeIds(id), this.directReports(id, ['active'])]);
-        membersOf.set(id, subtree);
-        teamSizeOf.set(id, direct.length);
-      }),
-    );
-    const allIds = [...new Set([...membersOf.values()].flat())];
-    const objectIds = allIds.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id));
-
-    /* ---------------- data ---------------- */
-    const [orders, targets] = await Promise.all([
-      this.orderModel
-        .find({
-          counsellorId: { $in: [...allIds, ...objectIds] },
-          status: { $ne: OrderStatus.CANCELLED },
-          $or: [
-            { orderDate: { $gte: prevStart, $lt: end } },
-            { registrationDate: { $gte: start, $lt: end } },
-            { admissionDate: { $gte: prevStart, $lt: end } },
-          ],
-        })
-        .select(
-          'counsellorId orderType orderDate registrationDate admissionDate finalFee status Approved paymentSchemaVersion paymentMode lumpsumPayments loans subscriptions credits lumpsumDetails loanDetails subscriptionDetails',
-        )
-        .lean(),
-      this.targetModel.find({ monthKey, userId: { $in: objectIds } }).select('userId targets').lean(),
-    ]);
-
-    const inMonth = (d?: Date | null) => !!d && d >= start && d < end;
-    const inPrev = (d?: Date | null) => !!d && d >= prevStart && d < start;
+    const ctx = await this.prepare(query, user);
+    const { base, roots, membersOf, teamSizeOf, perOrder, perLead, targets } = ctx;
+    if (!roots.length) return { ...base, rows: [], totals: totalsOf([]) };
 
     // Per-person numbers.
     const own = new Map<string, any>();
     const ownRow = (userId: string) => {
       let r = own.get(userId);
       if (!r) {
-        r = { registrations: 0, admissions: 0, target: 0, booked: 0, lastMonthRealised: 0, realised: 0 };
+        r = { registrations: 0, admissions: 0, target: 0, booked: 0, lastMonthRealised: 0, realised: 0, unrealised: 0, regRevenue: 0 };
         own.set(userId, r);
       }
       return r;
     };
-    for (const t of targets as any[]) ownRow(String(t.userId)).target += toMoney(t?.targets?.revenue);
-    for (const o of orders as any[]) {
-      const isRegistration = o.orderType === OrderType.REGISTRATION;
-      const regDate = asDate(o.registrationDate) || asDate(o.orderDate);
-      const admDate = isRegistration ? null : asDate(o.admissionDate) || asDate(o.orderDate);
-      const r = ownRow(String(o.counsellorId));
-      if (inMonth(regDate)) r.registrations += 1;
-      if (inMonth(admDate)) {
-        r.admissions += 1;
-        r.booked += toMoney(o.finalFee);
-        r.realised += calculateActualRevenue(o).total;
-      } else if (inPrev(admDate)) {
-        r.lastMonthRealised += receivedBetween(o, start, collectedUntil);
-      }
+    for (const t of targets) ownRow(String(t.userId)).target += toMoney(t?.targets?.revenue);
+    // Registration / Adm Done = leads moved to those stages (Leads section).
+    for (const l of perLead) {
+      const r = ownRow(l.userId);
+      if (l.kind === 'registration') r.registrations += 1;
+      else r.admissions += 1;
+    }
+    // Money = approved orders (any payment status).
+    for (const o of perOrder) {
+      const r = ownRow(o.counsellorId);
+      r.booked += o.booked;
+      r.realised += o.realised;
+      r.unrealised += o.unrealised;
+      r.regRevenue += o.regRevenue;
+      r.lastMonthRealised += o.lastMonthRealised;
     }
 
     /* ---------------- reporting senior (team name) + role ---------------- */
@@ -213,7 +135,7 @@ export class OrderTargetReportService {
       .map((u: any) => {
         const id = String(u._id);
         const members = membersOf.get(id) || [id];
-        const sum = { registrations: 0, admissions: 0, target: 0, booked: 0, lastMonthRealised: 0, realised: 0, unrealised: 0 };
+        const sum = { registrations: 0, admissions: 0, target: 0, booked: 0, lastMonthRealised: 0, realised: 0, unrealised: 0, regRevenue: 0 };
         let active = false;
         for (const mId of members) {
           const r = own.get(mId);
@@ -225,9 +147,11 @@ export class OrderTargetReportService {
           sum.booked += r.booked;
           sum.lastMonthRealised += r.lastMonthRealised;
           sum.realised += r.realised;
-          sum.unrealised += Math.max(0, r.booked - r.realised);
+          sum.unrealised += r.unrealised;
+          sum.regRevenue += r.regRevenue;
         }
         const target = toMoney(sum.target);
+        // Realised already holds every kind: admissions, registrations, last month's.
         const realised = toMoney(sum.realised);
         const seniorId = seniorOf.get(id) || '';
         const role: any = u.role ? roleById.get(String(u.role)) : null;
@@ -251,8 +175,8 @@ export class OrderTargetReportService {
           lastMonthRealised: toMoney(sum.lastMonthRealised),
           realised,
           unrealised: toMoney(sum.unrealised),
+          regRevenue: toMoney(sum.regRevenue),
           achievementPct: target > 0 ? round2((realised / target) * 100) : null,
-          perDayNeeded: remainingDays > 0 && target > 0 ? Math.round(Math.max(0, target - realised) / remainingDays) : 0,
         };
       })
       // Leavers in a team list only when they still have numbers this month.
@@ -262,7 +186,326 @@ export class OrderTargetReportService {
           a.teamName.localeCompare(b.teamName) || b.realised - a.realised || b.booked - a.booked || a.name.localeCompare(b.name),
       );
 
-    return { ...base, rows, totals: totalsOf(rows, remainingDays) };
+    return { ...base, rows, totals: totalsOf(rows) };
+  }
+
+  /** Scope, rows, members and the classified approved orders of the month. */
+  private async prepare(query: any, user: any) {
+    const tz = getBusinessTimezone();
+    const now = new Date();
+    const todayKey = toDateKey(now, tz);
+    const monthKey = /^\d{4}-\d{2}$/.test(String(query?.month || ''))
+      ? String(query.month)
+      : todayKey.slice(0, 7);
+    const teamMode = query?.team === true || query?.team === 'true';
+    const parentId = query?.parentId ? String(query.parentId) : '';
+    const levelNumber = Number(query?.level ?? 1);
+    const level = Number.isFinite(levelNumber) ? levelNumber : 1;
+
+    const [y, m] = monthKey.split('-').map(Number);
+    const prevKey = monthKeyOf(y, m - 1);
+    const nextKey = monthKeyOf(y, m + 1);
+    const start = startOfDayInTimezone(`${monthKey}-01`, tz);
+    const end = startOfDayInTimezone(`${nextKey}-01`, tz);
+    const prevStart = startOfDayInTimezone(`${prevKey}-01`, tz);
+    const totalDays = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    // "Till date": this month's collections stop at now for the current month.
+    const collectedUntil = end.getTime() < now.getTime() ? end : now;
+    // Days left in the month, today included (0 for a past month).
+    const todayStart = startOfDayInTimezone(todayKey, tz);
+    const remainingDays =
+      now.getTime() >= end.getTime()
+        ? 0
+        : now.getTime() < start.getTime()
+          ? totalDays
+          : Math.max(1, Math.round((end.getTime() - todayStart.getTime()) / 86400000));
+
+    const base = {
+      month: monthKey,
+      monthLabel: monthLabel(monthKey),
+      previousMonth: prevKey,
+      previousMonthLabel: monthLabel(prevKey),
+      today: todayKey,
+      totalDays,
+      remainingDays,
+      level,
+      team: teamMode,
+      parentId: parentId || null,
+    };
+
+    /* ---------------- scope (admins: everyone; others: self + under) ---------------- */
+    const scope: Set<string> | null = isAdminUser(user) ? null : await this.scopeIds(user);
+    if (parentId && scope && !scope.has(parentId)) {
+      throw new ForbiddenException('You can only see your own team');
+    }
+
+    /* ---------------- rows: level users, or a person's direct team ---------------- */
+    let roots: any[];
+    if (parentId) {
+      roots = (await this.directReports(parentId)).filter((u) => !scope || scope.has(String(u._id)));
+    } else {
+      roots = await this.usersAtLevel(level);
+      if (scope) roots = roots.filter((u) => scope.has(String(u._id)));
+    }
+
+    // Team mode: a row = the person + everyone under them.
+    const membersOf = new Map<string, string[]>();
+    const teamSizeOf = new Map<string, number>();
+    await Promise.all(
+      roots.map(async (r) => {
+        const id = String(r._id);
+        if (!teamMode) {
+          membersOf.set(id, [id]);
+          return;
+        }
+        const [subtree, direct] = await Promise.all([this.subtreeIds(id), this.directReports(id, ['active'])]);
+        membersOf.set(id, subtree);
+        teamSizeOf.set(id, direct.length);
+      }),
+    );
+    const allIds = [...new Set([...membersOf.values()].flat())];
+    const objectIds = allIds.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id));
+
+    /* ---------------- data (approved orders only) ---------------- */
+    const [orders, targets] = await Promise.all([
+      allIds.length
+        ? this.orderModel
+            .find({
+              counsellorId: { $in: [...allIds, ...objectIds] },
+              status: { $ne: OrderStatus.CANCELLED },
+              $and: [
+                {
+                  $or: [
+                    { Approved: true },
+                    { 'registrationApproval.approved': true },
+                  ],
+                },
+                {
+                  $or: [
+                    { orderDate: { $gte: prevStart, $lt: end } },
+                    { registrationDate: { $gte: start, $lt: end } },
+                    { admissionDate: { $gte: prevStart, $lt: end } },
+                  ],
+                },
+              ],
+            })
+            .select(
+              'counsellorId counsellorName studentName email mobile courseName leadId orderType orderDate registrationDate registrationAmount admissionDate finalFee status Approved registrationApproval approvedAt paymentSchemaVersion paymentMode lumpsumPayments loans subscriptions credits lumpsumDetails loanDetails subscriptionDetails',
+            )
+            .lean()
+        : [],
+      objectIds.length
+        ? this.targetModel.find({ monthKey, userId: { $in: objectIds } }).select('userId targets').lean()
+        : [],
+    ]);
+
+    const inMonth = (d?: Date | null) => !!d && d >= start && d < end;
+    const inPrev = (d?: Date | null) => !!d && d >= prevStart && d < start;
+    const EPOCH = new Date(0);
+
+    // Every order that shows in a number, with its amounts.
+    const perOrder: ReportOrder[] = [];
+    for (const o of orders as any[]) {
+      const isRegistration = o.orderType === OrderType.REGISTRATION;
+      const hasRegStage = isRegistration || !!o.registrationDate;
+      const regApproved = isRegistration ? !!o.Approved : !!o.registrationApproval?.approved || !!o.Approved;
+      const admApproved = !isRegistration && !!o.Approved;
+      const regDate = hasRegStage ? asDate(o.registrationDate) || asDate(o.orderDate) : null;
+      const admDate = isRegistration ? null : asDate(o.admissionDate) || asDate(o.orderDate);
+      const admittedThisMonth = admApproved && inMonth(admDate);
+      const totalReceived = toMoney(calculateActualRevenue(o).total);
+      const common = {
+        orderId: String(o._id),
+        counsellorId: String(o.counsellorId),
+        counsellorName: o.counsellorName || '',
+        studentName: o.studentName || '',
+        email: o.email || '',
+        mobile: o.mobile || '',
+        courseName: o.courseName || '',
+        leadId: o.leadId ?? null,
+        orderType: isRegistration ? 'Registration' : 'Admission',
+        registrationDate: regDate,
+        admissionDate: admDate,
+        finalFee: toMoney(o.finalFee),
+        registrationAmount: toMoney(o.registrationAmount),
+        totalReceived,
+        paymentStatus: o.status,
+      };
+
+      const fee = toMoney(o.finalFee);
+      const unrealised = toMoney(Math.max(0, fee - totalReceived));
+      // An approved registration books the order: its full fee is Booked and
+      // whatever has been received on it (0, the registration amount or more)
+      // is Realised. The payment status (Fully / Partially Paid) is not checked.
+      const registrationCounted = regApproved && inMonth(regDate) && !admittedThisMonth;
+      if (registrationCounted) {
+        // Money received up to the end of the month (till today for this month);
+        // later payments count in the month they come in.
+        const got = isV2Order(o) ? receivedBetween(o, EPOCH, collectedUntil) : totalReceived;
+        perOrder.push({ ...common, kind: 'registration', booked: fee, realised: got, unrealised, regRevenue: got, lastMonthRealised: 0, receivedBefore: 0 });
+      }
+      if (admittedThisMonth) {
+        const receivedBefore = isV2Order(o) ? receivedBetween(o, EPOCH, start) : 0;
+        const realised = toMoney(Math.max(0, totalReceived - receivedBefore));
+        // Already booked as an approved registration in an earlier month: the fee
+        // is not booked a second time (its money of this month is still realised).
+        const bookedEarlier = hasRegStage && regApproved && !!regDate && regDate < start;
+        perOrder.push({
+          ...common,
+          kind: 'admission',
+          booked: bookedEarlier ? 0 : fee,
+          realised,
+          receivedBefore,
+          unrealised,
+          regRevenue: 0,
+          lastMonthRealised: 0,
+        });
+      } else if (admApproved && inPrev(admDate)) {
+        const got = receivedBetween(o, start, collectedUntil);
+        // Collected this month, so it is realised revenue of the month too.
+        perOrder.push({ ...common, kind: 'lastMonth', booked: 0, realised: got, unrealised: 0, regRevenue: 0, lastMonthRealised: got, receivedBefore: 0 });
+      }
+    }
+
+    const perLead = await this.stageLeads(allIds, objectIds, start, end);
+
+    return { base, roots, membersOf, teamSizeOf, perOrder, perLead, targets: targets as any[], allIds };
+  }
+
+  /**
+   * Leads moved to "Registration Done" / "Admission Done" this month (Leads
+   * section stage history), credited to the person who moved them.
+   *  - A lead counts once per stage: its first move to that stage.
+   *  - A lead that reached Admission Done by the end of the month is not a
+   *    registration of this month (it shows only as an admission).
+   */
+  private async stageLeads(allIds: string[], objectIds: Types.ObjectId[], start: Date, end: Date): Promise<ReportLead[]> {
+    if (!allIds.length || !this.stageHistoryModel) return [];
+    const STAGES = [REG_STAGE, ADM_STAGE];
+    const leadIds: any[] = await this.stageHistoryModel.distinct('leadId', {
+      stageName: { $in: STAGES },
+      changedAt: { $gte: start, $lt: end },
+      userId: { $in: objectIds },
+    } as any);
+    if (!leadIds.length) return [];
+
+    const history: any[] = await this.stageHistoryModel
+      .find({ leadId: { $in: leadIds }, stageName: { $in: STAGES }, changedAt: { $lt: end } } as any)
+      .select('leadId stageName userId changedAt')
+      .sort({ changedAt: 1 })
+      .lean();
+    const first = new Map<string, { reg?: any; adm?: any }>();
+    for (const h of history) {
+      const key = String(h.leadId);
+      const f = first.get(key) || {};
+      if (h.stageName === REG_STAGE && !f.reg) f.reg = h;
+      if (h.stageName === ADM_STAGE && !f.adm) f.adm = h;
+      first.set(key, f);
+    }
+
+    const inMonth = (d?: Date) => !!d && d >= start && d < end;
+    const scope = new Set(allIds);
+    const picked: { leadId: string; kind: 'registration' | 'admission'; userId: string; changedAt: Date }[] = [];
+    for (const [leadId, f] of first) {
+      if (f.adm && inMonth(f.adm.changedAt)) {
+        if (scope.has(String(f.adm.userId))) picked.push({ leadId, kind: 'admission', userId: String(f.adm.userId), changedAt: f.adm.changedAt });
+      } else if (!f.adm && f.reg && inMonth(f.reg.changedAt) && scope.has(String(f.reg.userId))) {
+        picked.push({ leadId, kind: 'registration', userId: String(f.reg.userId), changedAt: f.reg.changedAt });
+      }
+    }
+    if (!picked.length) return [];
+
+    const leads: any[] = await this.leadModel
+      .find({ _id: { $in: picked.map((p) => new Types.ObjectId(p.leadId)) } })
+      .select('leadId name phone email city state source assignedTo stageId status')
+      .lean();
+    const leadById = new Map(leads.map((l) => [String(l._id), l]));
+    const stageIds = [...new Set(leads.map((l) => (l.stageId ? String(l.stageId) : '')).filter(Boolean))];
+    const userIds = [...new Set([...picked.map((p) => p.userId), ...leads.map((l) => (l.assignedTo ? String(l.assignedTo) : ''))].filter(Boolean))];
+    const [stages, users] = await Promise.all([
+      this.leadStageModel.find({ _id: { $in: stageIds.map((id) => new Types.ObjectId(id)) } }).select('_id name').lean(),
+      this.userModel.find({ _id: { $in: userIds.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id)) } }).select('_id name').lean(),
+    ]);
+    const stageName = new Map((stages as any[]).map((s) => [String(s._id), s.name]));
+    const userName = new Map((users as any[]).map((u) => [String(u._id), u.name]));
+
+    return picked
+      .filter((p) => leadById.has(p.leadId))
+      .map((p) => {
+        const l = leadById.get(p.leadId);
+        return {
+          id: p.leadId,
+          leadId: l.leadId ?? null,
+          name: l.name || '',
+          phone: l.phone || '',
+          email: l.email || '',
+          city: l.city || '',
+          state: l.state || '',
+          source: l.source || '',
+          kind: p.kind,
+          userId: p.userId,
+          movedBy: userName.get(p.userId) || '',
+          assignedTo: l.assignedTo ? userName.get(String(l.assignedTo)) || '' : '',
+          stageDate: p.changedAt,
+          currentStage: l.stageId ? stageName.get(String(l.stageId)) || '' : '',
+          status: l.status || '',
+        };
+      });
+  }
+
+  /**
+   * Orders behind the numbers of one row (userId, with team = the whole team)
+   * or of every row of the current view (no userId). The UI filters by kind.
+   */
+  async details(query: any, user: any) {
+    const ctx = await this.prepare(query, user);
+    const userId = query?.userId ? String(query.userId) : '';
+    let ids: string[];
+    if (userId) {
+      if (!ctx.membersOf.has(userId)) throw new ForbiddenException('This person is not in the report');
+      ids = ctx.membersOf.get(userId)!;
+    } else {
+      ids = [...new Set([...ctx.membersOf.values()].flat())];
+    }
+    const idSet = new Set(ids);
+    const orders = ctx.perOrder
+      .filter((o) => idSet.has(o.counsellorId))
+      .sort((a, b) => {
+        const da = (a.admissionDate || a.registrationDate)?.getTime() || 0;
+        const db = (b.admissionDate || b.registrationDate)?.getTime() || 0;
+        return db - da;
+      });
+    const leads = ctx.perLead
+      .filter((l) => idSet.has(l.userId))
+      .sort((a, b) => b.stageDate.getTime() - a.stageDate.getTime());
+    const target = toMoney(
+      ctx.targets.filter((t) => idSet.has(String(t.userId))).reduce((s, t) => s + toMoney(t?.targets?.revenue), 0),
+    );
+    const sum = (k: keyof ReportOrder) => toMoney(orders.reduce((s, o) => s + (Number(o[k]) || 0), 0));
+    const realised = sum('realised');
+    const regRevenue = sum('regRevenue');
+    const lastMonthRealised = sum('lastMonthRealised');
+    return {
+      ...ctx.base,
+      userId: userId || null,
+      orders,
+      leads,
+      summary: {
+        registrations: leads.filter((l) => l.kind === 'registration').length,
+        admissions: leads.filter((l) => l.kind === 'admission').length,
+        target,
+        booked: sum('booked'),
+        /** everything realised this month: admissions + registrations + last month's */
+        realised,
+        /** realised on this month's admissions only */
+        admissionRealised: toMoney(realised - regRevenue - lastMonthRealised),
+        receivedBefore: sum('receivedBefore'),
+        unrealised: sum('unrealised'),
+        regRevenue,
+        lastMonthRealised,
+        achievementPct: target > 0 ? round2((realised / target) * 100) : null,
+      },
+    };
   }
 
   /** Active, unblocked users whose role has this level (same rule as the other level reports). */
@@ -366,7 +609,7 @@ function receivedBetween(order: any, from: Date, to: Date): number {
   return toMoney(total);
 }
 
-function totalsOf(rows: any[], remainingDays: number) {
+function totalsOf(rows: any[]) {
   const sum = (k: string) => toMoney(rows.reduce((s, r) => s + (Number(r[k]) || 0), 0));
   const target = sum('target');
   const realised = sum('realised');
@@ -379,7 +622,58 @@ function totalsOf(rows: any[], remainingDays: number) {
     lastMonthRealised: sum('lastMonthRealised'),
     realised,
     unrealised: sum('unrealised'),
+    regRevenue: sum('regRevenue'),
     achievementPct: target > 0 ? round2((realised / target) * 100) : null,
-    perDayNeeded: rows.reduce((s, r) => s + (Number(r.perDayNeeded) || 0), 0),
   };
+}
+
+const REG_STAGE = 'Registration Done';
+const ADM_STAGE = 'Admission Done';
+
+export interface ReportLead {
+  /** Lead _id */
+  id: string;
+  leadId: number | null;
+  name: string;
+  phone: string;
+  email: string;
+  city: string;
+  state: string;
+  source: string;
+  kind: 'registration' | 'admission';
+  /** who moved the lead to the stage (gets the credit) */
+  userId: string;
+  movedBy: string;
+  assignedTo: string;
+  /** when it was moved to the stage */
+  stageDate: Date;
+  currentStage: string;
+  status: string;
+}
+
+export interface ReportOrder {
+  orderId: string;
+  counsellorId: string;
+  counsellorName: string;
+  studentName: string;
+  email: string;
+  mobile: string;
+  courseName: string;
+  leadId: number | null;
+  orderType: string;
+  registrationDate: Date | null;
+  admissionDate: Date | null;
+  finalFee: number;
+  registrationAmount: number;
+  totalReceived: number;
+  paymentStatus: string;
+  /** registration | admission | lastMonth (admission of the previous month collecting now) */
+  kind: 'registration' | 'admission' | 'lastMonth';
+  booked: number;
+  realised: number;
+  /** Received before the month started (admissions: usually the registration). */
+  receivedBefore: number;
+  unrealised: number;
+  regRevenue: number;
+  lastMonthRealised: number;
 }

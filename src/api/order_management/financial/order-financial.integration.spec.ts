@@ -2320,39 +2320,102 @@ describe('registration orders become the admission in place', () => {
       return o;
     };
     // March: one registration still open, two admissions (100k fee, 30k + 50k received).
-    await mk({ orderType: OrderType.REGISTRATION, registrationAmount: 5000, registrationDate: '2025-03-05T06:00:00.000Z', orderDate: day('2025-03-05') });
+    const reg = await mk({ orderType: OrderType.REGISTRATION, registrationAmount: 5000, registrationDate: '2025-03-05T06:00:00.000Z', orderDate: day('2025-03-05') });
     const a1 = await mk({ orderDate: day('2025-03-10'), lumpsumPayments: [{ registrationAmount: 30000, amountReceived: 30000 }], credits: [{ amount: 70000, dueDate: '2030-01-01', remarks: 'x' }] });
     const a2 = await mk({ orderDate: day('2025-03-12'), lumpsumPayments: [{ registrationAmount: 50000, amountReceived: 50000 }], credits: [{ amount: 50000, dueDate: '2030-01-01', remarks: 'x' }] });
     await m.Order.updateMany({ _id: { $in: [a1._id, a2._id] } }, { $set: { admissionDate: day('2025-03-12') } });
+    // Not approved: never in the report.
+    const notApproved = await mk({ orderDate: day('2025-03-14'), lumpsumPayments: [{ registrationAmount: 40000, amountReceived: 40000 }], credits: [{ amount: 60000, dueDate: '2030-01-01', remarks: 'x' }] });
+    // Registered (2nd) and admitted (15th) in March: only an admission.
+    const sameMonth = await mk({ orderDate: day('2025-03-02'), lumpsumPayments: [{ registrationAmount: 10000, amountReceived: 10000, paymentDate: '2025-03-02' }], credits: [{ amount: 90000, dueDate: '2030-01-01', remarks: 'x' }] });
+    await m.Order.updateOne({ _id: sameMonth._id }, { $set: { registrationDate: day('2025-03-02'), registrationAmount: 10000, admissionDate: day('2025-03-15'), registrationApproval: { approved: true } } });
+    // Registered in February (20k paid then), admitted in March: the 20k is not March's realised.
+    const febReg = await mk({ orderDate: day('2025-02-10'), lumpsumPayments: [{ registrationAmount: 20000, amountReceived: 20000, paymentDate: '2025-02-10' }], credits: [{ amount: 80000, dueDate: '2030-01-01', remarks: 'x' }] });
+    await m.Order.updateOne({ _id: febReg._id }, { $set: { registrationDate: day('2025-02-10'), registrationAmount: 20000, admissionDate: day('2025-03-20'), registrationApproval: { approved: true } } });
     // February admission paid 9,500 in March ("till date realised in last month").
     const feb = await mk({ orderDate: day('2025-02-20'), lumpsumPayments: [{ registrationAmount: 10000, amountReceived: 10000, paymentDate: '2025-02-20' }], credits: [{ amount: 90000, dueDate: '2030-01-01', remarks: 'x' }] });
     await m.Order.updateOne(
       { _id: feb._id },
       { $set: { admissionDate: day('2025-02-20') }, $push: { 'lumpsumPayments.0.receipts': { amount: 9500, receivedAt: day('2025-03-03') } } as any },
     );
+    await m.Order.updateMany(
+      { _id: { $in: [reg._id, a1._id, a2._id, sameMonth._id, febReg._id, feb._id] } },
+      { $set: { Approved: true } },
+    );
+    expect(notApproved.Approved).toBeFalsy();
 
     const reportLogic: any = {
       getUsersUnder: async (u: any) => (String(u?.userId) === SENIOR.toString() ? [{ _id: REPORT_BD }] : []),
       getDirectUsersUnder: async (u: any) => (String(u?.userId) === SENIOR.toString() ? [{ _id: REPORT_BD }] : []),
     };
-    const svc = new OrderTargetReportService(m.Order, TargetModel as any, ProfileModel as any, m.User, m.Role, reportLogic);
+    // Registration / Adm Done come from lead stage moves (Leads section).
+    const OTHER_USER = new Types.ObjectId();
+    const REG_ID = new Types.ObjectId();
+    const ADM_ID = new Types.ObjectId();
+    const leadIds = Array.from({ length: 7 }, () => new Types.ObjectId());
+    const [L1, L2, L3, L4, L5, L6, L7] = leadIds;
+    await m.Lead.collection.insertMany(
+      leadIds.map((_id, i) => ({ _id, leadId: 7730001 + i, name: `Report Lead ${i + 1}`, phone: `97000000${i}`, source: 'manual', stageId: REG_ID, isActive: true })),
+    );
+    const move = (leadId: any, stage: 'Registration Done' | 'Admission Done', on: string, userId: any = REPORT_BD) => ({
+      leadId,
+      stageId: stage === 'Registration Done' ? REG_ID : ADM_ID,
+      stageName: stage,
+      userId,
+      changedAt: day(on),
+    });
+    await m.LeadStageHistory.collection.insertMany([
+      move(L1, 'Registration Done', '2025-03-05'), // registration
+      move(L2, 'Registration Done', '2025-03-02'), // registered + admitted in March: admission only
+      move(L2, 'Admission Done', '2025-03-15'),
+      move(L3, 'Registration Done', '2025-02-10'), // February registration, March admission
+      move(L3, 'Admission Done', '2025-03-20'),
+      move(L4, 'Admission Done', '2025-02-20'), // February admission: not March
+      move(L5, 'Registration Done', '2025-03-06'), // moved twice: counted once
+      move(L5, 'Registration Done', '2025-03-07'),
+      move(L6, 'Registration Done', '2025-03-08', OTHER_USER), // someone else's
+      move(L7, 'Registration Done', '2025-03-09'), // admitted in April: still a March registration
+      move(L7, 'Admission Done', '2025-04-02'),
+    ]);
+
+    const svc = new OrderTargetReportService(m.Order, TargetModel as any, ProfileModel as any, m.User, m.Role, reportLogic, m.LeadStageHistory, m.Lead, m.LeadStage);
     // Level 1 (BDA), own numbers.
     const out: any = await svc.report({ month: '2025-03', level: 91 }, adminUser);
     const row = out.rows.find((r: any) => r.userId === counsellor);
     expect(row).toMatchObject({
       teamName: 'Team Dharam',
       roleName: 'Report BDA',
-      registrations: 3, // open registration + two direct admissions
-      admissions: 2,
+      registrations: 3, // L1, L5, L7 (leads)
+      admissions: 2, // L2, L3 (leads)
       target: 300000,
-      booked: 200000,
-      realised: 80000,
-      unrealised: 120000,
-      lastMonthRealised: 9500,
-      achievementPct: 26.67,
+      booked: 400000, // a1 + a2 + sameMonth + the open registration (full fee); febReg was booked in February
+      // 30k + 50k + 10k (same month) + 0 (Feb registration money) + 5k registration + 9.5k Feb admission
+      realised: 104500,
+      unrealised: 385000, // 290k on admissions + 95k due on the registration
+      regRevenue: 5000, // part of realised
+      lastMonthRealised: 9500, // part of realised
+      achievementPct: 34.83,
     });
-    expect(out.rows.some((r: any) => r.userId === SENIOR.toString())).toBe(false); // other level
+    expect(row.perDayNeeded).toBeUndefined();
+    expect(row.totalRevenue).toBeUndefined(); // realised holds every kind
     expect(out.remainingDays).toBe(0); // past month
+    expect(out.totalDays).toBe(31);
+    expect(out.rows.some((r: any) => r.userId === SENIOR.toString())).toBe(false); // other level
+
+    // Orders behind the numbers.
+    const det: any = await svc.details({ month: '2025-03', level: 91, userId: counsellor }, adminUser);
+    const kinds = (k: string) => det.orders.filter((o: any) => o.kind === k).map((o: any) => o.orderId).sort();
+    expect(kinds('registration')).toEqual([String(reg._id)]);
+    expect(kinds('admission')).toEqual([a1._id, a2._id, sameMonth._id, febReg._id].map(String).sort());
+    expect(kinds('lastMonth')).toEqual([String(feb._id)]);
+    expect(det.orders.find((o: any) => o.orderId === String(febReg._id))).toMatchObject({ receivedBefore: 20000, realised: 0, unrealised: 80000, booked: 0 });
+    expect(det.orders.find((o: any) => o.orderId === String(reg._id))).toMatchObject({ kind: 'registration', booked: 100000, realised: 5000, unrealised: 95000 });
+    expect(det.summary).toMatchObject({ realised: 104500, admissionRealised: 90000, regRevenue: 5000, lastMonthRealised: 9500, registrations: 3, admissions: 2, achievementPct: 34.83, target: 300000 });
+    const leadsOf = (k: string) => det.leads.filter((l: any) => l.kind === k).map((l: any) => l.leadId).sort();
+    expect(leadsOf('registration')).toEqual([7730001, 7730005, 7730007]);
+    expect(leadsOf('admission')).toEqual([7730002, 7730003]);
+    expect(det.leads[0]).toMatchObject({ movedBy: 'Tanu', name: expect.any(String) });
+    expect(det.orders.find((o: any) => o.orderId === String(feb._id))).toMatchObject({ kind: 'lastMonth', realised: 9500 });
 
     // Senior's level with Team: the senior's row combines the team (targets too).
     await TargetModel.create({ userId: SENIOR, monthKey: '2025-03', targets: { revenue: 100000 } });
@@ -2361,17 +2424,19 @@ describe('registration orders become the admission in place', () => {
       teamSize: 1,
       members: 2,
       target: 400000,
-      booked: 200000,
-      realised: 80000,
+      booked: 400000,
+      realised: 104500,
       admissions: 2,
-      achievementPct: 20,
+      achievementPct: 26.13,
     });
     // Expanding the senior lists the direct team with the same columns.
     const expanded: any = await svc.report({ month: '2025-03', level: 92, team: 'true', parentId: SENIOR.toString() }, adminUser);
     expect(expanded.rows.map((r: any) => r.userId)).toEqual([counsellor]);
-    expect(expanded.rows[0]).toMatchObject({ target: 300000, realised: 80000 });
+    expect(expanded.rows[0]).toMatchObject({ target: 300000, realised: 104500 });
 
     await m.User.collection.deleteMany({ _id: { $in: [SENIOR, REPORT_BD] } });
+    await m.Lead.collection.deleteMany({ _id: { $in: leadIds } });
+    await m.LeadStageHistory.collection.deleteMany({ leadId: { $in: leadIds } });
     await m.Role.collection.deleteMany({ _id: { $in: [BDA_ROLE, LEAD_ROLE] } });
   });
 });

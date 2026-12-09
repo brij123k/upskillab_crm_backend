@@ -69,6 +69,15 @@ export class OrderController {
         return this.targetReport.report(query, req.user);
     }
 
+    /** Orders behind the report numbers (one row: userId; all rows of the view: no userId). */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Get('report/target-achievement/orders')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.READ)
+    targetAchievementOrders(@Query() query: any, @Req() req: any) {
+        return this.targetReport.details(query, req.user);
+    }
+
     @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
     @Roles('Admin', 'bd')
     @Post()
