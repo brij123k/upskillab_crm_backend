@@ -575,6 +575,27 @@ export class Order {
   @Prop()
   managerApprovedAt?: Date;
 
+  /**
+   * Upskillab LMS link (admin chose "create LMS user" on approval).
+   * status: sent | failed. lmsStatus mirrors Upskillab: PENDING | APPROVED | REJECTED.
+   */
+  @Prop({ type: Object, default: undefined })
+  lms?: {
+    status: 'sent' | 'failed';
+    lmsOrderId?: string;
+    lmsStatus?: string;
+    existingUser?: boolean;
+    batchId?: string;
+    batchCode?: string;
+    sentAt?: Date;
+    sentBy?: Types.ObjectId;
+    lastSyncedAt?: Date;
+    lastSyncedReceived?: number;
+    lastSyncedFinalFee?: number;
+    error?: string;
+    errorAt?: Date;
+  };
+
   /** Invoice emailed to student + counsellor after admin approval. */
   @Prop()
   invoiceNumber?: string;

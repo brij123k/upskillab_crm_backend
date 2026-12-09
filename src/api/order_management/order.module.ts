@@ -46,6 +46,11 @@ import { LeadHistoryModule } from '../lead_management/lead-history/lead-history.
 import { Target, TargetSchema } from 'src/schema/target.schema';
 import { Profile, ProfileSchema } from 'src/schema/profile.schema';
 import { OrderTargetReportService } from './reports/order-target-report.service';
+import { OrderLmsService } from './lms/order-lms.service';
+import {
+  UpskillabBatch,
+  UpskillabBatchSchema,
+} from 'src/schema/enrolled_leads/upskillab-catalog.schema';
 @Module({
   imports: [
     UserModule,
@@ -65,6 +70,7 @@ import { OrderTargetReportService } from './reports/order-target-report.service'
       { name: CreditNotificationRun.name, schema: CreditNotificationRunSchema },
       { name: Target.name, schema: TargetSchema },
       { name: Profile.name, schema: ProfileSchema },
+      { name: UpskillabBatch.name, schema: UpskillabBatchSchema },
     ]),
     LeadHistoryModule,
     UserActivityModule,
@@ -79,6 +85,7 @@ import { OrderTargetReportService } from './reports/order-target-report.service'
     PendingCreditNotificationService,
     OrderInvoiceService,
     OrderTargetReportService,
+    OrderLmsService,
   ],
   exports: [OrderService, EmiCronService, OrderFinancialModule],
 })

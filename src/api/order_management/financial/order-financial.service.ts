@@ -102,6 +102,11 @@ export interface FinancialActor {
 export class OrderFinancialService {
   private readonly logger = new Logger(OrderFinancialService.name);
   private transactionsSupported: boolean | null = null;
+  /**
+   * Called after an order's money changes (fee, payments, credits). Set by the
+   * LMS link service to push the new amounts to Upskillab.
+   */
+  onFinancialChange?: (orderId: string) => void;
 
   constructor(
     @InjectConnection() private readonly connection: Connection,
@@ -280,6 +285,11 @@ export class OrderFinancialService {
 
     const result = await this.orderModel.updateOne(filter, update, { session });
     if (result.matchedCount === 0) throw new ConcurrentModificationError();
+    try {
+      this.onFinancialChange?.(String(order._id));
+    } catch {
+      /* never block a payment on the LMS sync */
+    }
   }
 
   private async claimPaymentKey(

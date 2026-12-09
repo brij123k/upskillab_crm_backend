@@ -31,6 +31,7 @@ import {
 import { PendingCreditService } from './credits/pending-credit.service';
 import { PendingCreditNotificationService } from './credits/pending-credit-notification.service';
 import { OrderTargetReportService } from './reports/order-target-report.service';
+import { OrderLmsService } from './lms/order-lms.service';
 @ApiTags('Order')
 @Controller('order')
 export class OrderController {
@@ -39,6 +40,7 @@ export class OrderController {
         private readonly pendingCreditService: PendingCreditService,
         private readonly pendingCreditNotifications: PendingCreditNotificationService,
         private readonly targetReport: OrderTargetReportService,
+        private readonly lms: OrderLmsService,
     ) { }
 
     /**
@@ -253,16 +255,60 @@ export class OrderController {
         PERMISSIONS.Orders.MODULE,
         PERMISSIONS.Orders.ACTIONS.APPROVE,
     )
-    approve(
+    @ApiOperation({
+        summary:
+            'Admin approval. Body { createLmsUser?: boolean, lmsBatchId?: string } – when createLmsUser is true the order is also sent to Upskillab to create the LMS student (a failure there does not undo the approval; see the returned lms result).',
+    })
+    async approve(
         @Param('id') id: string,
         @Req() req: any,
+        @Body() body: { createLmsUser?: boolean; lmsBatchId?: string } = {},
     ) {
         // Final approval is the Admin's step; other approvers use the HR approval.
         if (!isAdminUser(req.user) && !req.user?.isSuperAdmin) {
             throw new ForbiddenException('Only an admin can give the final approval. Use manager approval instead.');
         }
         const approvedBy = req.user.userId;
-        return this.service.approveOrder(id, approvedBy);
+        const result: any = await this.service.approveOrder(id, approvedBy);
+        if (!body?.createLmsUser) return result;
+        let lms: any;
+        try {
+            lms = await this.lms.send(id, approvedBy, body.lmsBatchId || undefined);
+        } catch (e: any) {
+            lms = { ok: false, status: 'failed', error: e?.message, message: `Could not create the LMS user: ${e?.message}` };
+        }
+        const plain = result?.toObject ? result.toObject() : result;
+        return plain && typeof plain === 'object' ? { ...plain, lmsResult: lms } : { result: plain, lmsResult: lms };
+    }
+
+    /** Send (or re-send after a failure) an approved order to Upskillab to create the LMS student. Admin only. */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Post(':id/lms')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.APPROVE)
+    sendToLms(@Param('id') id: string, @Req() req: any, @Body() body: { lmsBatchId?: string } = {}) {
+        if (!isAdminUser(req.user) && !req.user?.isSuperAdmin) {
+            throw new ForbiddenException('Only an admin can create the LMS user');
+        }
+        return this.lms.send(id, req.user.userId, body?.lmsBatchId || undefined);
+    }
+
+    /** Push the current amounts of a linked order to Upskillab now. */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Post(':id/lms/sync')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.APPROVE)
+    syncLms(@Param('id') id: string) {
+        return this.lms.sync(id);
+    }
+
+    /** Upskillab approval status of a linked order. */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Get(':id/lms/status')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.READ)
+    lmsStatus(@Param('id') id: string) {
+        return this.lms.refreshStatus(id);
     }
 
     /**
