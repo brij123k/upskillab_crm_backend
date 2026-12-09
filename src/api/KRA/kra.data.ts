@@ -21,7 +21,11 @@ export class KraData {
   }
 
   findByRoleId(roleId: string) {
-    return this.model.findOne({roleId}).populate('roleId', 'name');
+    // Cast explicitly: with the installed mongoose / @nestjs/mongoose versions a
+    // `type: Types.ObjectId` prop can compile to Mixed, and then a string id
+    // never matches the stored ObjectId (every role looked "not configured").
+    const id = Types.ObjectId.isValid(String(roleId)) ? new Types.ObjectId(String(roleId)) : roleId;
+    return this.model.findOne({ roleId: id }).populate('roleId', 'name');
   }
 
   upsertByRoleId(roleId: string, data: any) {

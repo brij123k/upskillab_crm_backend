@@ -2,8 +2,10 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 
 import { Types } from 'mongoose';
 
@@ -15,7 +17,41 @@ import { UpdateHolidayDto } from 'src/dto/holiday/update-holiday.dto';
 export class HolidayLogic {
   constructor(
     private readonly data: HolidayData,
+    private readonly moduleRef: ModuleRef,
   ) {}
+
+  private readonly logger = new Logger(HolidayLogic.name);
+
+  /**
+   * A holiday added / changed / removed for a day that already passed:
+   * that day is decided again for every working employee (in the background).
+   * Future days need nothing: the calendar shows the holiday from the list.
+   */
+  private redecideDays(dates: (Date | null | undefined)[]) {
+    const yesterday = this.startOfDay(new Date());
+    yesterday.setDate(yesterday.getDate() - 1);
+    const days = [...new Set(dates.filter(Boolean).map((d) => this.startOfDay(d as Date).getTime()))]
+      .map((t) => new Date(t))
+      .filter((d) => d <= yesterday);
+    if (!days.length) return;
+    void (async () => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { AttendanceLogic } = require('../attendance/attendance.logic');
+        const attendance = this.moduleRef.get(AttendanceLogic, { strict: false });
+        const employees = await attendance.workingEmployees();
+        for (const e of employees) {
+          for (const d of days) {
+            if (e.joinedOn && e.joinedOn > d) continue;
+            await attendance.redecideRange(e.userId, d, d, { notify: false });
+          }
+        }
+        this.logger.log(`Holiday change: attendance of ${days.length} day(s) decided again for ${employees.length} employees`);
+      } catch (e: any) {
+        this.logger.warn(`Holiday change: attendance update failed: ${e?.message}`);
+      }
+    })();
+  }
 
   private startOfDay(input: Date) {
     const date = new Date(input);
@@ -44,12 +80,14 @@ export class HolidayLogic {
       );
     }
 
-    return this.data.create({
+    const created = await this.data.create({
       name: dto.name.trim(),
       date: normalizedDate,
       description: dto.description?.trim(),
       isActive: dto.isActive ?? true,
     });
+    this.redecideDays([normalizedDate]);
+    return created;
   }
 
   findAll(query: any = {}) {
@@ -118,7 +156,9 @@ export class HolidayLogic {
       payload.date = normalizedDate;
     }
 
-    return this.data.update(id, payload);
+    const updated = await this.data.update(id, payload);
+    this.redecideDays([existing.date, payload.date]);
+    return updated;
   }
 
   async delete(id: string) {
@@ -132,7 +172,9 @@ export class HolidayLogic {
       throw new NotFoundException('Holiday not found');
     }
 
-    return this.data.delete(id);
+    const deleted = await this.data.delete(id);
+    this.redecideDays([existing.date]);
+    return deleted;
   }
 
   async isHoliday(date: Date) {

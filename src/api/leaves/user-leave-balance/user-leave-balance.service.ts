@@ -200,6 +200,10 @@ await this.balanceModel.create({
 
         encashedEL: 0,
 
+        availableCompOff: 0,
+
+        earnedCompOff: 0,
+
         lastCreditedMonth: this.currentMonth(),
 
         yearClosed: false,
@@ -460,6 +464,14 @@ async carryForwardToNextYear(
 
         encashedEL: 0,
 
+        /**
+         * Comp off can be used any time: carried as it is.
+         */
+
+        availableCompOff: previousBalance.availableCompOff || 0,
+
+        earnedCompOff: 0,
+
         lastCreditedMonth: 1,
 
         yearClosed: false,
@@ -494,7 +506,7 @@ async carryForwardToNextYear(
 
 async deductLeave(
   userId: string,
-  leaveType: 'CL' | 'EL',
+  leaveType: 'CL' | 'EL' | 'CO' | string,
   days: number,
 ) {
   const balance = await this.ensureBalance(userId);
@@ -517,6 +529,14 @@ async deductLeave(
     }
 
     balance.availableCL -= days;
+  } else if (leaveType === 'CO') {
+    if ((balance.availableCompOff || 0) < days) {
+      throw new BadRequestException(
+        'Insufficient Comp Off balance.',
+      );
+    }
+
+    balance.availableCompOff = (balance.availableCompOff || 0) - days;
   } else {
     if (balance.availableEL < days) {
       throw new BadRequestException(
@@ -538,7 +558,7 @@ async deductLeave(
 
 async restoreLeave(
   userId: string,
-  leaveType: 'CL' | 'EL',
+  leaveType: 'CL' | 'EL' | 'CO' | string,
   days: number,
 ) {
   const balance = await this.ensureBalance(userId);
@@ -557,9 +577,37 @@ async restoreLeave(
 
   if (leaveType === 'CL') {
     balance.availableCL += days;
+  } else if (leaveType === 'CO') {
+    balance.availableCompOff = (balance.availableCompOff || 0) + days;
   } else {
     balance.availableEL += days;
   }
+
+  await balance.save();
+
+  return balance;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                 Comp Off                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Adds (days > 0) or takes back (days < 0) comp off earned by working on a
+ * week off / holiday. Never goes below 0.
+ */
+async adjustCompOff(
+  userId: string,
+  days: number,
+) {
+  const balance = await this.ensureBalance(userId);
+
+  if (!balance || !days) {
+    return balance;
+  }
+
+  balance.availableCompOff = Math.max(0, (balance.availableCompOff || 0) + days);
+  balance.earnedCompOff = Math.max(0, (balance.earnedCompOff || 0) + days);
 
   await balance.save();
 
@@ -632,6 +680,12 @@ async getBalanceSummary(
 
     encashedEL:
       balance.encashedEL,
+
+    availableCompOff:
+      balance.availableCompOff || 0,
+
+    earnedCompOff:
+      balance.earnedCompOff || 0,
 
     lastCreditedMonth:
       balance.lastCreditedMonth,

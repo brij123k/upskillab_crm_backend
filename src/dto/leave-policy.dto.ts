@@ -5,6 +5,8 @@ import {
   IsMongoId,
   IsNotEmpty,
   IsOptional,
+  IsString,
+  Matches,
   Max,
   Min,
 } from 'class-validator';
@@ -72,6 +74,15 @@ export class CreateLeavePolicyDto {
   maxCarryForwardEL?: number = 0;
 
   @ApiPropertyOptional({
+    description: 'Leave cancel time (HH:mm) on the first leave day; empty = until the day starts',
+    example: '10:00',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^$|^([01]\d|2[0-3]):[0-5]\d$/, { message: 'Leave cancel time must be HH:mm (24h)' })
+  leaveCancelCutoff?: string;
+
+  @ApiPropertyOptional({
     description: 'Policy active status',
     example: true,
     default: true,
@@ -124,6 +135,15 @@ export class UpdateLeavePolicyDto {
   @IsInt()
   @Min(0)
   maxCarryForwardEL?: number;
+
+  @ApiPropertyOptional({
+    description: 'Leave cancel time (HH:mm) on the first leave day; empty = until the day starts',
+    example: '10:00',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^$|^([01]\d|2[0-3]):[0-5]\d$/, { message: 'Leave cancel time must be HH:mm (24h)' })
+  leaveCancelCutoff?: string;
 
   @ApiPropertyOptional({
     description: 'Policy active status',

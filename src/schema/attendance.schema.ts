@@ -16,6 +16,8 @@ export enum AttendanceStatus {
 export enum AttendanceLeaveType {
   CL = 'CL',
   EL = 'EL',
+  /** Comp off (earned by working on a week off / holiday) */
+  CO = 'CO',
 }
 
 @Schema({ timestamps: true })
@@ -56,6 +58,26 @@ statusChangedAt?: Date;
 
 @Prop()
 statusChangeRemark?: string;
+
+  /** The employee really logged in on this day (not an auto-created record). */
+  @Prop()
+  loggedIn?: boolean;
+
+  /** week_off | holiday when the day is one (also kept when worked as comp off). */
+  @Prop()
+  dayType?: string;
+
+  /** Worked a week off / holiday with KRA complete → comp off earned. */
+  @Prop()
+  compOff?: boolean;
+
+  /** The comp off of this day was added to the leave balance. */
+  @Prop()
+  compOffCredited?: boolean;
+
+  /** Absent mail sent to the employee for this day. */
+  @Prop()
+  absentMailSentAt?: Date;
 
   createdAt: Date;
   updatedAt: Date;

@@ -1,5 +1,7 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { Types } from 'mongoose';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { InjectModel } from '@nestjs/mongoose';
+import { Cron } from '@nestjs/schedule';
+import { Model, Types } from 'mongoose';
 import { CreateAttendanceDto } from 'src/dto/attendance/create-attendance.dto';
 import { UpdateAttendanceDto } from 'src/dto/attendance/update-attendance.dto';
 import { AttendanceLeaveType, AttendanceStatus } from 'src/schema/attendance.schema';
@@ -7,9 +9,22 @@ import { AttendanceData } from './attendance.data';
 import { KraLogic } from '../KRA/kra.logic';
 import { ProfileData } from '../profile/profile.data';
 import { LeaveData } from '../leaves/leave.data';
-import { LeaveStatus, LeaveType } from 'src/schema/leave.schema';
+import { LeaveRevokeStatus, LeaveStatus, LeaveType } from 'src/schema/leave.schema';
 import { ChangeAttendanceStatusDto } from 'src/dto/attendance/change-attendance-status.dto';
 import { HolidayLogic } from '../holiday/holiday.logic';
+import { UserLeaveBalanceService } from '../leaves/user-leave-balance/user-leave-balance.service';
+import { EmailService } from 'src/common/services/email.service';
+import { User } from 'src/schema/user.schema';
+import { Profile } from 'src/schema/profile.schema';
+
+/** Employees whose attendance is kept (inactive / resigned ones are left out). */
+const WORKING_STATUSES = ['active', 'probation'];
+
+const LEAVE_LABELS: Record<string, string> = {
+  CL: 'Casual Leave (CL)',
+  EL: 'Earned Leave (EL)',
+  CO: 'Comp Off (CO)',
+};
 
 @Injectable()
 export class AttendanceLogic {
@@ -19,7 +34,13 @@ export class AttendanceLogic {
     private readonly profileData: ProfileData,
     private readonly leaveData: LeaveData,
     private readonly holidayLogic: HolidayLogic,
+    private readonly leaveBalanceService: UserLeaveBalanceService,
+    private readonly emailService: EmailService,
+    @InjectModel(User.name) private readonly userModel: Model<User>,
+    @InjectModel(Profile.name) private readonly profileModel: Model<Profile>,
   ) {}
+
+  private readonly logger = new Logger(AttendanceLogic.name);
 
   private startOfDay(input = new Date()) {
     const d = new Date(input);
@@ -95,6 +116,11 @@ export class AttendanceLogic {
     };
   }
 
+  /* ======================================================================== */
+  /*  Day decision                                                            */
+  /* ======================================================================== */
+
+  /** Leave of the day: approved first, then pending (newest first). */
   private async findLeaveForDate(userId: string, date: Date) {
     const { start, end } = this.getAttendanceDateRange(date);
     const leaves = await this.leaveData.findByUserInRange(userId, start, end, {
@@ -119,15 +145,16 @@ export class AttendanceLogic {
     const rangeStart = leave?.leaveFrom || leave?.leaveDate;
     const rangeEnd = leave?.leaveTo || leave?.leaveFrom || leave?.leaveDate;
     const rangeLabel = rangeStart
-      ? `${new Date(rangeStart).toLocaleDateString()}${rangeEnd ? ` to ${new Date(rangeEnd).toLocaleDateString()}` : ''}`
+      ? `${new Date(rangeStart).toLocaleDateString('en-IN')}${rangeEnd ? ` to ${new Date(rangeEnd).toLocaleDateString('en-IN')}` : ''}`
       : 'selected date';
     const approvalState = leaveStatus === LeaveStatus.APPROVED ? 'approved' : 'pending';
-    return `Auto-marked ${leaveType || 'leave'} (${approvalState}) for ${rangeLabel}`;
+    return `${LEAVE_LABELS[leaveType] || leaveType || 'Leave'} (${approvalState}) for ${rangeLabel}`;
   }
 
   private getLeaveType(value: any) {
     const normalized = String(value || '').toUpperCase();
     if (normalized === LeaveType.EL) return AttendanceLeaveType.EL;
+    if (normalized === LeaveType.CO) return AttendanceLeaveType.CO;
     return AttendanceLeaveType.CL;
   }
 
@@ -135,274 +162,559 @@ export class AttendanceLogic {
     return Types.ObjectId.isValid(userId) ? new Types.ObjectId(userId) : userId;
   }
 
-  private async createOrUpdateAutoAttendance(userId: string, date: Date, payload: any) {
-    const existing = await this.data.findByUserAndDate(userId, this.startOfDay(date));
-    if (existing) {
-      return existing;
-    }
-
-    return this.data.upsert(userId, this.startOfDay(date), {
-      userId: this.toUserReference(userId),
-      date: this.startOfDay(date),
-      ...payload,
-    });
-  }
-
-  private async refreshExistingAttendanceRecord(userId: string, targetDate: Date, existing: any) {
-    if (!existing) {
-      return null;
-    }
-
-    const currentStatus = String(existing?.status || '').toLowerCase();
-    const isPresent = currentStatus === AttendanceStatus.PRESENT;
-    if (isPresent) {
-      return existing;
-    }
-
-    if (this.isSunday(targetDate)) {
-      return this.data.update(existing._id.toString(), {
-        ...this.buildWeekOffPayload(targetDate),
-        logoutTime: existing.logoutTime,
-      });
-    }
-
-    const holiday =
-    await this.holidayLogic.isHoliday(
-      targetDate,
-    );
-
-  if (holiday) {
-    return this.data.update(
-      existing._id.toString(),
-      {
-        loginTime:
-          existing.loginTime ||
-          targetDate,
-
-        logoutTime:
-          existing.logoutTime,
-
-        workHours: 0,
-
-        status:
-          AttendanceStatus.HOLIDAY,
-
-        leaveType: undefined,
-
-        reason:
-          holiday.name ||
-          'Auto-marked as holiday',
-
-        kraResult: {
-          source: 'holiday',
-
-          holidayId:
-            holiday?._id
-              ?.toString?.() || null,
-
-          holidayName:
-            holiday?.name || null,
-
-          holidayDescription:
-            holiday?.description || null,
-        },
-      },
+  /** The approved revoke request of this day, if any. */
+  private revocationOf(leave: any, day: Date) {
+    const key = this.startOfDay(day).getTime();
+    return (leave?.revocations || []).find(
+      (r: any) => r?.status === LeaveRevokeStatus.APPROVED && this.startOfDay(new Date(r.date)).getTime() === key,
     );
   }
 
-
-    const leave = await this.findLeaveForDate(userId, targetDate);
-
-    if (leave) {
-      const leaveType = this.getLeaveType(leave.leaveType);
-      const payload = {
-        loginTime: existing.loginTime || targetDate,
-        logoutTime: existing.logoutTime,
-        workHours: existing.workHours ?? this.getAutoWorkHours(AttendanceStatus.LEAVE),
-        status: AttendanceStatus.LEAVE,
-        leaveType,
-        reason: this.getLeaveAttendanceReason(leave),
-        kraResult: {
-          source: 'leave',
-          leaveId: leave?._id?.toString?.() || null,
-          leaveType,
-          leaveStatus: leave?.status || null,
-        },
-      };
-
-      return this.data.update(existing._id.toString(), payload);
-    }
-
-    const kraResult = await this.kraLogic.compareByUser(userId, targetDate);
-    const status = kraResult?.status || AttendanceStatus.PRESENT;
-    const payload = {
-      loginTime: existing.loginTime || targetDate,
-      logoutTime: existing.logoutTime,
-      workHours: existing.workHours ?? this.getAutoWorkHours(status),
-      status,
-      reason: kraResult?.reason || 'Auto-marked from KRA comparison',
-      kraResult,
-    };
-
-    return this.data.update(existing._id.toString(), payload);
+  /**
+   * The employee really logged in on the day: recorded at login, or (older
+   * records) a login time that is not the auto-created midnight.
+   */
+  private hasRealLogin(record: any, day: Date) {
+    if (!record) return false;
+    if (record.loggedIn) return true;
+    const login = record.loginTime ? new Date(record.loginTime).getTime() : 0;
+    return !!login && login !== this.startOfDay(day).getTime();
   }
 
-  async reconcileAttendanceForUser(userId: string, referenceDate = new Date(), days = 4) {
-    const normalizedReferenceDate = this.startOfDay(referenceDate);
-    const safeDays = Math.max(0, Number(days) || 0);
-    const processed: any[] = [];
-
-    for (let offset = 1; offset <= safeDays; offset += 1) {
-      const targetDate = this.startOfDay(this.addDays(normalizedReferenceDate, -offset));
-
-      const existing = await this.data.findByUserAndDate(userId, targetDate);
-      if (existing) {
-        const refreshed = await this.refreshExistingAttendanceRecord(userId, targetDate, existing);
-        processed.push({
-          date: targetDate,
-          status: refreshed?.status || existing.status,
-          skipped: true,
-          refreshed: Boolean(refreshed && String(refreshed.status || '').toLowerCase() !== String(existing.status || '').toLowerCase()),
-        });
-        continue;
-      }
-
-      if (this.isSunday(targetDate)) {
-        const record = await this.createOrUpdateAutoAttendance(userId, targetDate, this.buildWeekOffPayload(targetDate));
-        processed.push({ date: targetDate, status: record?.status || AttendanceStatus.WEEK_OFF, created: true, source: 'week_off' });
-        continue;
-      }
-
-      // ---------------------------------------
-    // Holiday
-    // ---------------------------------------
-    const holiday =
-      await this.holidayLogic.isHoliday(
-        targetDate,
-      );
-
-    if (holiday) {
-      const record =
-        await this.createOrUpdateAutoAttendance(
-          userId,
-          targetDate,
-          {
-            loginTime: targetDate,
-
-            workHours: 0,
-
-            status:
-              AttendanceStatus.HOLIDAY,
-
-            reason:
-              holiday.name ||
-              'Auto-marked as holiday',
-
-            kraResult: {
-              source: 'holiday',
-
-              holidayId:
-                holiday?._id
-                  ?.toString?.() ||
-                null,
-
-              holidayName:
-                holiday?.name ||
-                null,
-
-              holidayDescription:
-                holiday?.description ||
-                null,
-            },
-          },
-        );
-
-      processed.push({
-        date: targetDate,
-
-        status:
-          record?.status ||
-          AttendanceStatus.HOLIDAY,
-
-        created: true,
-
-        source: 'holiday',
-
-        holiday: {
-          id:
-            holiday?._id
-              ?.toString?.() ||
-            null,
-
-          name:
-            holiday?.name ||
-            null,
-
-          description:
-            holiday?.description ||
-            null,
-        },
-      });
-
-      continue;
+  /**
+   * Decides one past day of one employee and saves it:
+   *  1. week off / holiday – worked with the KRA complete → present + comp off
+   *     (added to the leave balance once); otherwise week off / holiday;
+   *  2. approved leave (day not revoked) → leave (CL / EL / CO);
+   *  3. otherwise the KRA levels of the role decide (pending leave included:
+   *     not logged in → absent; a revoked leave day follows the work done).
+   * Days changed by hand (admin / approved attendance request) are kept.
+   */
+  async decideDay(userId: string, date: Date, opts: { notify?: boolean } = {}) {
+    const day = this.startOfDay(date);
+    const existing: any = await this.data.findByUserAndDate(userId, day);
+    if (existing?.statusChangedBy) {
+      return existing; // changed by hand
     }
 
-      
-      const leave = await this.findLeaveForDate(userId, targetDate);
+    const loggedIn = this.hasRealLogin(existing, day);
+    const sunday = this.isSunday(day);
+    const holiday: any = sunday ? null : await this.holidayLogic.isHoliday(day);
+    const offType: 'week_off' | 'holiday' | null = sunday ? 'week_off' : holiday ? 'holiday' : null;
 
-      if (leave) {
+    let payload: Record<string, any> | null = null;
+    const unset: Record<string, ''> = {};
+
+    if (offType) {
+      const offLabel = offType === 'week_off' ? 'week off' : `holiday (${holiday?.name || 'Holiday'})`;
+      const holidayInfo = holiday
+        ? {
+            holidayId: holiday?._id?.toString?.() || null,
+            holidayName: holiday?.name || null,
+            holidayDescription: holiday?.description || null,
+          }
+        : {};
+      if (loggedIn) {
+        const kra: any = await this.kraLogic.compareByUser(userId, day);
+        const complete = kra?.appliedCriteria !== 'none' && kra?.status === AttendanceStatus.PRESENT;
+        if (complete) {
+          payload = {
+            status: AttendanceStatus.PRESENT,
+            dayType: offType,
+            compOff: true,
+            reason: `Worked on ${offLabel} with KRA complete – Comp Off earned`,
+            kraResult: { ...kra, source: 'comp_off', dayType: offType, ...holidayInfo },
+          };
+        }
+      }
+      if (!payload) {
+        payload =
+          offType === 'week_off'
+            ? {
+                status: AttendanceStatus.WEEK_OFF,
+                dayType: 'week_off',
+                compOff: false,
+                reason: loggedIn ? 'Week off (logged in, KRA not complete – no comp off)' : 'Week off (Sunday)',
+                kraResult: { source: 'week_off' },
+              }
+            : {
+                status: AttendanceStatus.HOLIDAY,
+                dayType: 'holiday',
+                compOff: false,
+                reason: [holiday?.name || 'Holiday', holiday?.description].filter(Boolean).join(' – '),
+                kraResult: { source: 'holiday', ...holidayInfo },
+              };
+      }
+      unset.leaveType = '';
+    } else {
+      const leave: any = await this.findLeaveForDate(userId, day);
+      const revoked = leave && leave.status === LeaveStatus.APPROVED ? this.revocationOf(leave, day) : null;
+
+      if (leave && leave.status === LeaveStatus.APPROVED && !revoked) {
         const leaveType = this.getLeaveType(leave.leaveType);
-        const record = await this.createOrUpdateAutoAttendance(userId, targetDate, {
-          loginTime: targetDate,
-          workHours: this.getAutoWorkHours(AttendanceStatus.LEAVE),
+        payload = {
           status: AttendanceStatus.LEAVE,
           leaveType,
+          compOff: false,
           reason: this.getLeaveAttendanceReason(leave),
           kraResult: {
             source: 'leave',
             leaveId: leave?._id?.toString?.() || null,
             leaveType,
-            leaveStatus: leave?.status || null,
+            leaveStatus: LeaveStatus.APPROVED,
           },
-        });
-        processed.push({ date: targetDate, status: record?.status || AttendanceStatus.LEAVE, created: true, source: 'leave' });
-        continue;
+        };
+      } else {
+        const kra: any = await this.kraLogic.compareByUser(userId, day);
+        const status = (kra?.status || AttendanceStatus.PRESENT) as AttendanceStatus;
+        const notes: string[] = [];
+        if (!loggedIn && !existing) notes.push('Not logged in');
+        if (leave && leave.status === LeaveStatus.PENDING) {
+          notes.push(`${LEAVE_LABELS[String(leave.leaveType).toUpperCase()] || 'Leave'} pending approval`);
+        }
+        if (revoked) notes.push('Leave revoked (approved) – counted by work done');
+        payload = {
+          status,
+          compOff: false,
+          reason: [...notes, kra?.reason || 'Auto-marked from KRA comparison'].join(' – '),
+          kraResult: {
+            ...kra,
+            ...(leave && leave.status === LeaveStatus.PENDING
+              ? {
+                  leave: {
+                    leaveId: leave?._id?.toString?.() || null,
+                    leaveType: this.getLeaveType(leave.leaveType),
+                    leaveStatus: LeaveStatus.PENDING,
+                  },
+                }
+              : {}),
+            ...(revoked
+              ? {
+                  revokedLeave: {
+                    leaveId: leave?._id?.toString?.() || null,
+                    leaveType: this.getLeaveType(leave.leaveType),
+                    revokedAt: revoked.reviewedAt || null,
+                  },
+                }
+              : {}),
+          },
+        };
+        unset.leaveType = '';
       }
-
-      const kraResult = await this.kraLogic.compareByUser(userId, targetDate);
-      const status = kraResult?.status || AttendanceStatus.PRESENT;
-
-      const record = await this.createOrUpdateAutoAttendance(userId, targetDate, {
-        loginTime: targetDate,
-        workHours: this.getAutoWorkHours(status),
-        status,
-        reason: kraResult?.reason || 'Auto-marked from KRA comparison',
-        kraResult,
-      });
-      processed.push({ date: targetDate, status: record?.status || status, created: true, source: 'kra' });
+      unset.dayType = '';
     }
 
+    // Comp off balance follows the day (added once, taken back if it no longer qualifies).
+    const credited = !!existing?.compOffCredited;
+    if (payload.compOff && !credited) {
+      payload.compOffCredited = await this.adjustCompOff(userId, 1, day);
+    } else if (!payload.compOff && credited) {
+      payload.compOffCredited = !(await this.adjustCompOff(userId, -1, day));
+    }
+
+    const status = payload.status as AttendanceStatus;
+    payload.workHours = existing?.logoutTime ? existing.workHours ?? 0 : this.getAutoWorkHours(status);
+
+    for (const k of Object.keys(unset)) {
+      if (payload[k] !== undefined) delete unset[k];
+    }
+
+    let record: any;
+    if (existing) {
+      record = await this.data.update(existing._id.toString(), {
+        $set: payload,
+        ...(Object.keys(unset).length ? { $unset: unset } : {}),
+      });
+    } else {
+      record = await this.data.upsert(userId, day, {
+        userId: this.toUserReference(userId),
+        date: day,
+        loginTime: day,
+        ...payload,
+      });
+    }
+
+    if (opts.notify && status === AttendanceStatus.ABSENT) {
+      await this.sendAbsentMail(record);
+    }
+    return record;
+  }
+
+  /** Adds / takes back comp off on the leave balance. True when it worked. */
+  private async adjustCompOff(userId: string, days: number, day: Date) {
+    try {
+      await this.leaveBalanceService.adjustCompOff(userId, days);
+      return true;
+    } catch (e: any) {
+      this.logger.warn(`Comp off ${days > 0 ? 'credit' : 'reversal'} failed for ${userId} on ${day.toDateString()}: ${e?.message}`);
+      return false;
+    }
+  }
+
+  /* ======================================================================== */
+  /*  Sandwich leave policy                                                   */
+  /* ======================================================================== */
+
+  /**
+   * SANDWICH LEAVE POLICY: a run of week offs / holidays / leave days with an
+   * absent day (uninformed or unapproved leave) right before AND right after
+   * it counts as absent – every day of the run, Sundays included. The days get
+   * their real status back when the rule no longer applies (e.g. an absent day
+   * is changed to present).
+   *
+   * Only a day WITHOUT a login counts as a side: an employee who logged in but
+   * was marked absent because the KRA was not met is not sandwiched.
+   *
+   * opts.onlyWithin: change only off days inside [from, to] (a re-run of a
+   * few days must not touch the days around them).
+   */
+  async applySandwich(
+    userId: string,
+    from: Date,
+    to: Date,
+    opts: { notify?: boolean; onlyWithin?: boolean } = {},
+  ) {
+    const rangeStart = this.addDays(this.startOfDay(from), -10);
+    const rangeEnd = this.addDays(this.startOfDay(to), 10);
+    const records: any[] = await this.data.findByUserBetween(userId, rangeStart, this.endOfDay(rangeEnd));
+    const byDay = new Map<number, any>();
+    for (const r of records) byDay.set(this.startOfDay(new Date(r.date)).getTime(), r);
+
+    const isSandwich = (r: any) => r?.kraResult?.source === 'sandwich';
+    const isOff = (r: any) =>
+      !!r &&
+      !r.statusChangedBy &&
+      (isSandwich(r) ||
+        [AttendanceStatus.WEEK_OFF, AttendanceStatus.HOLIDAY, AttendanceStatus.LEAVE].includes(r.status));
+    const isAbsent = (r: any) =>
+      !!r && r.status === AttendanceStatus.ABSENT && !isSandwich(r) && !this.hasRealLogin(r, new Date(r.date));
+    const windowStart = this.startOfDay(from).getTime();
+    const windowEnd = this.startOfDay(to).getTime();
+    const inWindow = (rec: any) => {
+      if (!opts.onlyWithin) return true;
+      const t = this.startOfDay(new Date(rec.date)).getTime();
+      return t >= windowStart && t <= windowEnd;
+    };
+
+    let changed = 0;
+    for (let d = new Date(rangeStart); d <= rangeEnd; ) {
+      const r = byDay.get(d.getTime());
+      if (!isOff(r)) {
+        d = this.addDays(d, 1);
+        continue;
+      }
+      // A run of off days.
+      const block: any[] = [];
+      let cur = new Date(d);
+      while (isOff(byDay.get(cur.getTime()))) {
+        block.push(byDay.get(cur.getTime()));
+        cur = this.addDays(cur, 1);
+      }
+      const before = byDay.get(this.addDays(d, -1).getTime());
+      const after = byDay.get(cur.getTime());
+      const sandwiched = isAbsent(before) && isAbsent(after);
+
+      for (const rec of block) {
+        if (!inWindow(rec)) continue;
+        if (sandwiched && !isSandwich(rec)) {
+          const label = rec.status === AttendanceStatus.LEAVE ? `${rec.leaveType || ''} leave`.trim() : rec.status === AttendanceStatus.HOLIDAY ? 'holiday' : 'week off';
+          const updated = await this.data.update(String(rec._id), {
+            $set: {
+              status: AttendanceStatus.ABSENT,
+              workHours: 0,
+              reason: `Sandwich leave policy – absent on ${this.fmt(before.date)} and ${this.fmt(after.date)}, so this ${label} counts as absent`,
+              kraResult: {
+                source: 'sandwich',
+                before: before.date,
+                after: after.date,
+                original: {
+                  status: rec.status,
+                  reason: rec.reason || null,
+                  leaveType: rec.leaveType || null,
+                  kraResult: rec.kraResult || null,
+                },
+              },
+            },
+            $unset: { leaveType: '' },
+          });
+          changed += 1;
+          if (opts.notify) await this.sendAbsentMail(updated);
+        } else if (!sandwiched && isSandwich(rec)) {
+          const o = rec.kraResult?.original || {};
+          await this.data.update(String(rec._id), {
+            $set: {
+              status: o.status || AttendanceStatus.WEEK_OFF,
+              reason: o.reason || '',
+              kraResult: o.kraResult || null,
+              workHours: 0,
+              ...(o.leaveType ? { leaveType: o.leaveType } : {}),
+            },
+          });
+          changed += 1;
+        }
+      }
+      d = cur;
+    }
+    return changed;
+  }
+
+  private fmt(v: any) {
+    return new Date(v).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  }
+
+  /* ======================================================================== */
+  /*  Absent mail                                                             */
+  /* ======================================================================== */
+
+  /** Mails the employee once per absent day with the reason. */
+  private async sendAbsentMail(record: any) {
+    try {
+      if (!record || record.status !== AttendanceStatus.ABSENT || record.absentMailSentAt) return;
+      const user: any =
+        record.userId && typeof record.userId === 'object' && record.userId.email
+          ? record.userId
+          : await this.userModel.findById(record.userId).select('name email status isBlocked').lean();
+      const email = String(user?.email || '').trim();
+      if (!email) return;
+      const full: any = user.status ? user : await this.userModel.findById(user._id).select('status isBlocked').lean();
+      if (!WORKING_STATUSES.includes(full?.status) || full?.isBlocked) return;
+
+      const html = this.absentMailHtml(user?.name || 'Employee', record);
+      const sent = await this.emailService.sendMail(email, `Attendance: marked absent on ${this.fmt(record.date)}`, html);
+      if (sent) {
+        await this.data.update(String(record._id), { $set: { absentMailSentAt: new Date() } });
+      }
+    } catch (e: any) {
+      this.logger.warn(`Absent mail failed: ${e?.message}`);
+    }
+  }
+
+  private absentMailHtml(name: string, record: any) {
+    const esc = (v: any) =>
+      String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
+    const kra = record.kraResult || {};
+    const rows: string[] = [];
+    if (kra.source === 'sandwich') {
+      rows.push(`<p>The <b>sandwich leave policy</b> applies: you were absent on ${esc(this.fmt(kra.before))} and ${esc(this.fmt(kra.after))}, so the week off / holiday / leave days in between also count as absent.</p>`);
+    } else {
+      const levels: any[] = Array.isArray(kra.levels) ? kra.levels : [];
+      const shown = levels.find((l) => l?.met) || levels[0];
+      if (shown?.criteria?.length) {
+        rows.push(
+          `<p>KRA needed for <b>${esc(shown.name)}</b>:</p><table cellpadding="6" style="border-collapse:collapse;border:1px solid #ddd">` +
+            `<tr style="background:#f5f5f5"><th align="left">KRA</th><th>Needed</th><th>Done</th></tr>` +
+            shown.criteria
+              .map(
+                (c: any) =>
+                  `<tr><td>${esc(c.label)}</td><td align="center">${esc(c.min)}</td><td align="center" style="color:${c.met ? '#15803d' : '#b91c1c'}">${esc(c.actual)}</td></tr>`,
+              )
+              .join('') +
+            `</table>`,
+        );
+      }
+      if (kra.leave?.leaveStatus === 'pending') {
+        rows.push(`<p>Your ${esc(kra.leave.leaveType)} leave for this day was still <b>pending approval</b>, so the day was decided by your work.</p>`);
+      }
+    }
+    return `
+      <div style="font-family:Arial,sans-serif;font-size:14px;color:#1f2937">
+        <p>Hi ${esc(name)},</p>
+        <p>You have been marked <b style="color:#b91c1c">absent</b> on <b>${esc(this.fmt(record.date))}</b>.</p>
+        <p><b>Reason:</b> ${esc(record.reason || kra.reason || 'KRA not met')}</p>
+        ${rows.join('')}
+        <p>If this is not correct, open <b>Attendance</b> in the CRM and send an attendance request with the reason. Your manager / HR will review it.</p>
+        <p style="color:#6b7280;font-size:12px">This is an automatic message from the CRM attendance system.</p>
+      </div>`;
+  }
+
+  /* ======================================================================== */
+  /*  Runs                                                                    */
+  /* ======================================================================== */
+
+  /** Working employees (active / probation, not blocked) with their joining day. */
+  async workingEmployees(): Promise<{ userId: string; joinedOn: Date | null }[]> {
+    const users: any[] = await this.userModel
+      .find({ status: { $in: WORKING_STATUSES }, isBlocked: { $ne: true } } as any)
+      .select('_id createdAt')
+      .lean();
+    if (!users.length) return [];
+    const profiles: any[] = await this.profileModel
+      .find({ userId: { $in: users.map((u) => u._id) } })
+      .select('userId statutoryDetails.dateOfJoining')
+      .lean();
+    const profileOf = new Map(profiles.map((p) => [String(p.userId), p]));
+    return users
+      .filter((u) => profileOf.has(String(u._id))) // employees have a profile
+      .map((u) => {
+        const doj = profileOf.get(String(u._id))?.statutoryDetails?.dateOfJoining;
+        const joined = doj ? new Date(doj) : u.createdAt ? new Date(u.createdAt) : null;
+        return { userId: String(u._id), joinedOn: joined && !Number.isNaN(joined.getTime()) ? this.startOfDay(joined) : null };
+      });
+  }
+
+  /** Re-decides the past days (yesterday at most) of a range, then the sandwich rule. */
+  async redecideRange(userId: string, from: Date, to: Date, opts: { notify?: boolean; onlyWithin?: boolean } = {}) {
+    const yesterday = this.addDays(this.startOfDay(new Date()), -1);
+    const last = this.startOfDay(to) > yesterday ? yesterday : this.startOfDay(to);
+    let count = 0;
+    for (let d = this.startOfDay(from); d <= last; d = this.addDays(d, 1)) {
+      await this.decideDay(userId, d, opts);
+      count += 1;
+    }
+    if (count) await this.applySandwich(userId, from, last, opts);
+    return count;
+  }
+
+  /** On login: the last few days of this employee (absent mails on). */
+  async reconcileAttendanceForUser(userId: string, referenceDate = new Date(), days = 4) {
+    const ref = this.startOfDay(referenceDate);
+    const safeDays = Math.max(0, Number(days) || 0);
+    if (!safeDays) return [];
+    const processed: any[] = [];
+    for (let offset = safeDays; offset >= 1; offset -= 1) {
+      const day = this.addDays(ref, -offset);
+      const rec: any = await this.decideDay(userId, day, { notify: true });
+      processed.push({ date: day, status: rec?.status || null });
+    }
+    await this.applySandwich(userId, this.addDays(ref, -safeDays), this.addDays(ref, -1), { notify: true });
     return processed;
   }
 
-  async reconcileAttendanceForAllUsers(referenceDate = new Date(), days = 30) {
-    const profiles = await this.profileData.findAll();
-    const userIds = (profiles || [])
-      .map((profile: any) => profile?.userId?._id?.toString?.() || profile?.userId?.toString?.())
-      .filter(Boolean);
-
+  /** Every working employee, last `days` days. */
+  async reconcileAttendanceForAllUsers(referenceDate = new Date(), days = 30, opts: { notify?: boolean } = {}) {
+    const employees = await this.workingEmployees();
+    const ref = this.startOfDay(referenceDate);
     const results: any[] = [];
-
-    for (const userId of userIds) {
-      const processed = await this.reconcileAttendanceForUser(userId, referenceDate, days);
-      results.push({ userId, processed });
+    for (const e of employees) {
+      try {
+        const from = this.addDays(ref, -Math.max(1, Number(days) || 1));
+        const start = e.joinedOn && e.joinedOn > from ? e.joinedOn : from;
+        const count = await this.redecideRange(e.userId, start, this.addDays(ref, -1), opts);
+        results.push({ userId: e.userId, days: count });
+      } catch (err: any) {
+        results.push({ userId: e.userId, error: err?.message });
+      }
     }
+    return { processedUsers: employees.length, days, referenceDate: ref, results };
+  }
 
+  /**
+   * Every night: yesterday (and the 2 days before, for late leave decisions)
+   * of every working employee is decided, absent mails are sent.
+   */
+  @Cron('0 30 0 * * *', { name: 'attendance-daily-finalize', timeZone: 'Asia/Kolkata' })
+  async finalizeRecentDays() {
+    try {
+      const out = await this.reconcileAttendanceForAllUsers(new Date(), 3, { notify: true });
+      this.logger.log(`Attendance: decided the last 3 days of ${out.processedUsers} employees`);
+    } catch (e: any) {
+      this.logger.warn(`Attendance daily run failed: ${e?.message}`);
+    }
+  }
+
+  /* ---------------- month re-run (background job) ---------------- */
+
+  private rerun: {
+    running: boolean;
+    month: string | null;
+    total: number;
+    done: number;
+    failed: number;
+    startedAt: Date | null;
+    finishedAt: Date | null;
+    startedBy: string | null;
+    error: string | null;
+  } = { running: false, month: null, total: 0, done: 0, failed: 0, startedAt: null, finishedAt: null, startedBy: null, error: null };
+
+  rerunStatus() {
+    return { ...this.rerun };
+  }
+
+  /**
+   * Re-decides every day of a month (till yesterday) for every working
+   * employee with the current KRA levels, leaves, holidays, sandwich rule and
+   * comp off. Days changed by hand are kept. No absent mails (old days).
+   */
+  startMonthRerun(month: string | undefined, startedBy: string) {
+    if (this.rerun.running) {
+      throw new BadRequestException(`A re-run of ${this.rerun.month} is already running (${this.rerun.done}/${this.rerun.total} employees)`);
+    }
+    const now = new Date();
+    const key = /^\d{4}-\d{2}$/.test(String(month || '')) ? String(month) : `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const [y, m] = key.split('-').map(Number);
+    const first = new Date(y, m - 1, 1);
+    const lastOfMonth = new Date(y, m, 0);
+    if (first > now) throw new BadRequestException('This month has not started yet');
+
+    this.rerun = { running: true, month: key, total: 0, done: 0, failed: 0, startedAt: new Date(), finishedAt: null, startedBy, error: null };
+    void (async () => {
+      try {
+        const employees = await this.workingEmployees();
+        this.rerun.total = employees.length;
+        for (const e of employees) {
+          try {
+            const from = e.joinedOn && e.joinedOn > first ? e.joinedOn : first;
+            if (from <= lastOfMonth) await this.redecideRange(e.userId, from, lastOfMonth, { notify: false });
+          } catch (err: any) {
+            this.rerun.failed += 1;
+            this.logger.warn(`Attendance re-run failed for ${e.userId}: ${err?.message}`);
+          }
+          this.rerun.done += 1;
+        }
+      } catch (err: any) {
+        this.rerun.error = err?.message || 'Re-run failed';
+      } finally {
+        this.rerun.running = false;
+        this.rerun.finishedAt = new Date();
+        this.logger.log(`Attendance re-run of ${key}: ${this.rerun.done} employees (${this.rerun.failed} failed)`);
+      }
+    })();
+    return this.rerunStatus();
+  }
+
+  /* ======================================================================== */
+  /*  Calendar                                                                */
+  /* ======================================================================== */
+
+  /**
+   * A month of one employee for the calendar: attendance records, holidays
+   * (with their reason, future ones too) and leaves (pending / approved).
+   */
+  async calendar(userId: string, monthQuery?: string, yearQuery?: string) {
+    const now = new Date();
+    const year = yearQuery ? Number(yearQuery) : now.getFullYear();
+    const month = monthQuery ? Number(monthQuery) : now.getMonth() + 1;
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+      throw new BadRequestException('Invalid month / year');
+    }
+    const start = new Date(year, month - 1, 1);
+    const end = this.endOfDay(new Date(year, month, 0));
+    const [records, holidays, leaves] = await Promise.all([
+      this.data.findAll({ userId, month: String(month), year: String(year) }),
+      this.holidayLogic.findAll({ month: String(month), year: String(year), isActive: 'true' }),
+      this.leaveData.findByUserInRange(userId, start, end, {
+        statuses: [LeaveStatus.APPROVED, LeaveStatus.PENDING],
+      }),
+    ]);
     return {
-      processedUsers: userIds.length,
-      days,
-      referenceDate: this.startOfDay(referenceDate),
-      results,
+      month,
+      year,
+      records,
+      holidays: (holidays as any[]).map((h: any) => ({
+        _id: h._id,
+        date: h.date,
+        name: h.name,
+        description: h.description || '',
+      })),
+      leaves: (leaves as any[]).map((l: any) => ({
+        _id: l._id,
+        leaveType: l.leaveType,
+        status: l.status,
+        subject: l.subject || '',
+        leaveFrom: l.leaveFrom || l.leaveDate,
+        leaveTo: l.leaveTo || l.leaveFrom || l.leaveDate,
+        revocations: (l.revocations || []).map((r: any) => ({ _id: r._id, date: r.date, status: r.status })),
+      })),
     };
   }
 
@@ -602,14 +914,18 @@ export class AttendanceLogic {
   }
 
   async recordLogin(userId: string, loginTime = new Date()) {
-    await this.reconcileAttendanceForUser(userId, loginTime, 4);
+    // Last days are (re)decided in the background: login does not wait for it.
+    void this.reconcileAttendanceForUser(userId, loginTime, 4).catch((e: any) =>
+      this.logger.warn(`Attendance catch-up on login failed: ${e?.message}`),
+    );
 
     const date = this.startOfDay(loginTime);
     const existing = await this.data.findByUserAndDate(userId, date);
     if (existing) {
-      if (!existing.loginTime) {
+      if (!existing.loggedIn || !existing.loginTime) {
         return this.data.update(existing._id.toString(), {
-          loginTime,
+          loginTime: existing.loggedIn && existing.loginTime ? existing.loginTime : loginTime,
+          loggedIn: true,
           status: existing.status || AttendanceStatus.LOGGEDIN,
           date,
         });
@@ -622,6 +938,7 @@ export class AttendanceLogic {
       return this.data.create({
         userId: new Types.ObjectId(userId),
         date,
+        loggedIn: true,
         ...this.buildWeekOffPayload(date, loginTime),
       });
     }
@@ -629,6 +946,7 @@ export class AttendanceLogic {
     return this.data.create({
       userId: new Types.ObjectId(userId),
       loginTime,
+      loggedIn: true,
       date,
       status: AttendanceStatus.LOGGEDIN,
       workHours: 0,
@@ -644,6 +962,7 @@ export class AttendanceLogic {
       return this.data.create({
         userId: new Types.ObjectId(userId),
         loginTime: logoutTime,
+        loggedIn: true,
         logoutTime,
         workHours: 0,
         status: kraResult.status || AttendanceStatus.PRESENT,
@@ -769,6 +1088,12 @@ export class AttendanceLogic {
 
   if (!updated) {
     throw new NotFoundException('Attendance not found');
+  }
+
+  // The change can start / end a sandwich (absent ↔ present) around this day.
+  const owner = (updated as any).userId?._id?.toString?.() || (updated as any).userId?.toString?.();
+  if (owner) {
+    await this.applySandwich(owner, updated.date, updated.date).catch(() => undefined);
   }
 
   return updated;

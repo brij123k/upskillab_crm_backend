@@ -1,4 +1,5 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { isAdminUser } from 'src/common/utils/has-permission.util';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from 'src/common/guards/jwt-auth.guard';
 import { RoleGuard } from 'src/common/guards/role.guard';
@@ -61,6 +62,21 @@ userAttendence(
 ) {
   return this.logic.getMyAttendance(userId, { month });
 }
+
+  @Get('calendar')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({
+    summary:
+      'A month of attendance for the calendar: records + holidays (with reason) + leaves (pending / approved). userId: admin only, default = me.',
+  })
+  calendar(@Req() req: any, @Query('userId') userId?: string, @Query('month') month?: string, @Query('year') year?: string) {
+    const me = String(req.user?.userId || '');
+    const target = userId && userId !== me ? userId : me;
+    if (target !== me && !isAdminUser(req.user) && !req.user?.isSuperAdmin) {
+      throw new ForbiddenException('You can only see your own attendance');
+    }
+    return this.logic.calendar(target, month, year);
+  }
 
   @Post('reconcile')
   // @UseGuards(JwtAuthGuard, RoleGuard)

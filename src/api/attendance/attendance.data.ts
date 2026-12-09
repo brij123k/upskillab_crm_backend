@@ -351,6 +351,14 @@ async findAll(filters: any = {}) {
     return this.model.findByIdAndDelete(id);
   }
 
+  /** Records of one employee between two instants, oldest first (plain objects). */
+  findByUserBetween(userId: string, from: Date, to: Date) {
+    return this.model
+      .find({ userId: new Types.ObjectId(userId), date: { $gte: from, $lte: to } })
+      .sort({ date: 1 })
+      .lean();
+  }
+
   upsert(userId: string, date: Date, data: any) {
     return this.model.findOneAndUpdate(
       { userId: new Types.ObjectId(userId), date },

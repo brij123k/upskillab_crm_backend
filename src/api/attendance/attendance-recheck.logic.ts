@@ -9,6 +9,7 @@ import { Types } from 'mongoose';
 
 import { AttendanceData } from './attendance.data';
 import { AttendanceRecheckData } from './attendance-recheck.data';
+import { AttendanceLogic } from './attendance.logic';
 
 import {
   AttendanceStatus,
@@ -32,6 +33,7 @@ export class AttendanceRecheckLogic {
   constructor(
     private readonly recheckData: AttendanceRecheckData,
     private readonly attendanceData: AttendanceData,
+    private readonly attendanceLogic: AttendanceLogic,
   ) {}
 
   async createRequest(
@@ -166,6 +168,16 @@ export class AttendanceRecheckLogic {
           'Attendance changed after employee recheck request',
         reviewerId,
       );
+
+      // An absent day that is now present can end a sandwich around it.
+      const attendanceUser =
+        attendance.userId?._id?.toString?.() ||
+        attendance.userId?.toString?.();
+      if (attendanceUser) {
+        await this.attendanceLogic
+          .applySandwich(attendanceUser, attendance.date, attendance.date)
+          .catch(() => undefined);
+      }
 
       return this.recheckData.review(
         requestId,

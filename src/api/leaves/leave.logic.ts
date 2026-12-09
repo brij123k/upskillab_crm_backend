@@ -1,10 +1,12 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { LeaveData } from './leave.data';
 import { LeavePolicyData } from './leave-policy.data';
 import { LeavePolicy } from 'src/schema/leave-policy.schema';
-import { LeaveStatus, LeaveType } from 'src/schema/leave.schema';
+import { LeaveRevokeStatus, LeaveStatus, LeaveType } from 'src/schema/leave.schema';
+import { isAdminUser } from 'src/common/utils/has-permission.util';
 import { User } from 'src/schema/user.schema';
 import { Profile } from 'src/schema/profile.schema';
 import { Role } from 'src/schema/role.schema';
@@ -51,7 +53,51 @@ export class LeaveLogic {
   private readonly leavePolicyModel: Model<LeavePolicy>,
 
   private readonly leaveBalanceService: UserLeaveBalanceService,
+
+  private readonly moduleRef: ModuleRef,
 ) {}
+
+  private readonly logger = new Logger(LeaveLogic.name);
+
+  /**
+   * Re-decides the attendance of the leave days that already happened (today
+   * included) after a leave changes. AttendanceLogic is looked up lazily: the
+   * attendance module depends on this one.
+   */
+  private async refreshAttendance(userId: string, from: Date, to: Date) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { AttendanceLogic } = require('../attendance/attendance.logic');
+      const attendance = this.moduleRef.get(AttendanceLogic, { strict: false });
+      await attendance?.redecideRange?.(userId, from, to);
+    } catch (e: any) {
+      this.logger.warn(`Attendance refresh after leave change failed: ${e?.message}`);
+    }
+  }
+
+  private dayCount(from: Date, to: Date) {
+    const a = this.normalizeDate(from);
+    const b = this.normalizeDate(to);
+    return Math.round((b.getTime() - a.getTime()) / 86400000) + 1;
+  }
+
+  /**
+   * Until when an approved (or pending) leave starting on `day` can be
+   * cancelled: the policy's leave cancel time on that day, or the start of
+   * the day when no time is set.
+   */
+  async cancelDeadline(userId: string, day: Date) {
+    const deadline = this.normalizeDate(day);
+    let cutoff = '';
+    try {
+      cutoff = String((await this.getPolicyForUser(userId))?.leaveCancelCutoff || '').trim();
+    } catch {
+      cutoff = '';
+    }
+    const m = cutoff.match(/^(\d{1,2}):(\d{2})$/);
+    if (m) deadline.setHours(Number(m[1]), Number(m[2]), 0, 0);
+    return { deadline, cutoff: m ? cutoff : '' };
+  }
 
   private normalizeDate(value: any) {
     const d = new Date(value);
@@ -395,6 +441,7 @@ async createPolicy(dto: CreateLeavePolicyDto) {
       dto.allowEarnedLeaveEncashment ?? true,
     maxCarryForwardEL:
       dto.maxCarryForwardEL ?? 0,
+    leaveCancelCutoff: dto.leaveCancelCutoff?.trim() || undefined,
     isActive: dto.isActive ?? true,
   });
 
@@ -444,6 +491,10 @@ async updatePolicy(
   if (dto.maxCarryForwardEL !== undefined) {
     payload.maxCarryForwardEL =
       dto.maxCarryForwardEL;
+  }
+
+  if (dto.leaveCancelCutoff !== undefined) {
+    payload.leaveCancelCutoff = dto.leaveCancelCutoff.trim();
   }
 
   if (dto.isActive !== undefined) {
@@ -583,6 +634,14 @@ async getPolicyByRole(
     if (balance.availableCL < totalDays) {
       throw new BadRequestException(
         'Insufficient Casual Leave.',
+      );
+    }
+
+  } else if (dto.leaveType === LeaveType.CO) {
+
+    if ((balance.availableCompOff || 0) < totalDays) {
+      throw new BadRequestException(
+        'Insufficient Comp Off. Comp off is earned by working on a week off or holiday with the KRA complete.',
       );
     }
 
@@ -929,6 +988,13 @@ console.log(leave)
     updated,
   );
 
+  // Approved → leave days become leave; rejected → they follow the work done.
+  await this.refreshAttendance(
+    leave.userId._id.toString(),
+    leaveFrom,
+    leaveTo,
+  );
+
   return {
 
     success: true,
@@ -977,12 +1043,9 @@ async cancelLeave(
   }
 
   /**
-   * Cannot cancel after leave start
+   * Cancel allowed until the leave cancel time of the first leave day
+   * (Leave Policy). After that an approved day can only be revoked.
    */
-
-  const today = new Date();
-
-  today.setHours(0, 0, 0, 0);
 
   const leaveFrom = new Date(
     leave.leaveFrom,
@@ -990,12 +1053,14 @@ async cancelLeave(
 
   leaveFrom.setHours(0, 0, 0, 0);
 
-  if (
-    leaveFrom.getTime() <=
-    today.getTime()
-  ) {
+  const userIdOfLeave = leave.userId?._id?.toString?.() || leave.userId?.toString?.();
+  const { deadline, cutoff } = await this.cancelDeadline(userIdOfLeave, leaveFrom);
+
+  if (Date.now() >= deadline.getTime()) {
     throw new BadRequestException(
-      'Leave cannot be cancelled after it has started.',
+      leave.status === LeaveStatus.APPROVED
+        ? `The leave cancel time has passed (${cutoff ? `${cutoff} on ` : 'start of '}${leaveFrom.toLocaleDateString('en-IN')}). If you came to work on a leave day, ask to revoke that day instead.`
+        : `The leave cancel time has passed (${cutoff ? `${cutoff} on ` : 'start of '}${leaveFrom.toLocaleDateString('en-IN')}).`,
     );
   }
 
@@ -1049,12 +1114,178 @@ async cancelLeave(
       },
     );
 
+  // A cancel on the first leave day (before the cancel time) frees today.
+  await this.refreshAttendance(
+    userIdOfLeave,
+    leaveFrom,
+    new Date(leave.leaveTo || leave.leaveFrom),
+  );
+
   return {
     success: true,
     message:
       'Leave cancelled successfully.',
     data: updated,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/*                               REVOKE LEAVE                                  */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The employee came to work on a day of an approved leave after the leave
+ * cancel time: they ask to revoke that day. The approver decides; approved →
+ * the day is no longer leave (1 day returned to the balance) and attendance
+ * follows the work done (KRA): present / half day / absent.
+ */
+async requestRevoke(
+  leaveId: string,
+  userId: string,
+  dto: { date: string; reason: string },
+) {
+  const leave: any = await this.data.findByUserAndId(userId, leaveId);
+  if (!leave) {
+    throw new NotFoundException('Leave request not found.');
+  }
+  if (leave.status !== LeaveStatus.APPROVED) {
+    throw new BadRequestException('Only an approved leave can be revoked.');
+  }
+  if (!dto?.reason?.trim()) {
+    throw new BadRequestException('Reason is required.');
+  }
+  const day = this.normalizeDate(dto?.date);
+  if (Number.isNaN(day.getTime())) {
+    throw new BadRequestException('Choose the day to revoke.');
+  }
+  const from = this.normalizeDate(leave.leaveFrom);
+  const to = this.normalizeDate(leave.leaveTo || leave.leaveFrom);
+  if (day < from || day > to) {
+    throw new BadRequestException('The day is not part of this leave.');
+  }
+  if (day.getTime() > this.normalizeDate(new Date()).getTime()) {
+    throw new BadRequestException('You can revoke a leave day only on or after that day. Cancel the leave instead.');
+  }
+  const { deadline } = await this.cancelDeadline(userId, from);
+  if (Date.now() < deadline.getTime()) {
+    throw new BadRequestException('The leave can still be cancelled. Cancel it instead of revoking.');
+  }
+  const same = (leave.revocations || []).find(
+    (r: any) => this.normalizeDate(r.date).getTime() === day.getTime() && r.status !== LeaveRevokeStatus.REJECTED,
+  );
+  if (same) {
+    throw new BadRequestException(
+      same.status === LeaveRevokeStatus.APPROVED ? 'This day is already revoked.' : 'A revoke request for this day is already pending.',
+    );
+  }
+
+  const updated = await this.data.update(leaveId, {
+    $push: {
+      revocations: {
+        date: day,
+        reason: dto.reason.trim(),
+        status: LeaveRevokeStatus.PENDING,
+        requestedAt: new Date(),
+      },
+    },
+  });
+
+  const approverIds = (leave.reportToUserIds?.length ? leave.reportToUserIds : [leave.reportToUserId])
+    .map((id: any) => id?._id?.toString?.() || id?.toString?.())
+    .filter(Boolean);
+  if (approverIds.length) {
+    await this.notificationEngine
+      .handleEvent({
+        event: NOTIFICATION_EVENT.LEAVE_REQUEST,
+        actorId: userId,
+        recipients: { userIds: approverIds },
+        title: `Revoke leave request from ${leave.userId?.name || 'employee'}`,
+        message: `${leave.userId?.name || 'Employee'} came to work on ${day.toLocaleDateString('en-IN')} (${leave.leaveType} leave) and asks to revoke that day: ${dto.reason.trim()}`,
+        entity: { type: NOTIFICATION_ENTITY.LEAVE, id: leaveId },
+        metadata: { redirectUrl: `/bd/leave-requests/${leaveId}`, leaveId, kind: 'leave-revoke' },
+      })
+      .catch(() => undefined);
+  }
+
+  return {
+    success: true,
+    message: 'Revoke request sent for approval.',
+    data: updated,
+  };
+}
+
+/** Approver (or admin) approves / rejects a revoke request. */
+async decideRevoke(
+  leaveId: string,
+  revocationId: string,
+  approver: any,
+  dto: { status: 'approved' | 'rejected'; reason?: string },
+) {
+  const approverId = String(approver?.userId || approver?._id || '');
+  let leave: any = await this.data.findByApproverAndId(approverId, leaveId);
+  if (!leave && isAdminUser(approver)) {
+    leave = await this.data.findById(leaveId);
+  }
+  if (!leave) {
+    throw new NotFoundException('Leave request not found.');
+  }
+  const leaveUserId = leave.userId?._id?.toString?.() || leave.userId?.toString?.();
+  if (leaveUserId === approverId) {
+    throw new ForbiddenException('You cannot decide your own revoke request.');
+  }
+  const rev = (leave.revocations || []).find((r: any) => String(r._id) === String(revocationId));
+  if (!rev) {
+    throw new NotFoundException('Revoke request not found.');
+  }
+  if (rev.status !== LeaveRevokeStatus.PENDING) {
+    throw new BadRequestException('Revoke request already processed.');
+  }
+  if (!['approved', 'rejected'].includes(dto?.status)) {
+    throw new BadRequestException('status must be approved or rejected');
+  }
+  if (dto.status === 'rejected' && !dto.reason?.trim()) {
+    throw new BadRequestException('Reason is required.');
+  }
+
+  if (dto.status === 'approved' && leave.status === LeaveStatus.APPROVED) {
+    // The day is no longer leave: give it back.
+    await this.leaveBalanceService.restoreLeave(leaveUserId, leave.leaveType, 1);
+  }
+
+  const updated = await this.data.updateRevocation(leaveId, revocationId, {
+    status: dto.status === 'approved' ? LeaveRevokeStatus.APPROVED : LeaveRevokeStatus.REJECTED,
+    reviewedBy: new Types.ObjectId(approverId),
+    reviewedAt: new Date(),
+    reviewRemark: dto.reason?.trim() || undefined,
+  });
+
+  if (dto.status === 'approved') {
+    await this.refreshAttendance(leaveUserId, rev.date, rev.date);
+  }
+
+  await this.notificationEngine
+    .handleEvent({
+      event: NOTIFICATION_EVENT.LEAVE_DECISION,
+      actorId: approverId,
+      recipients: { userIds: [leaveUserId] },
+      title: `Your revoke leave request was ${dto.status}`,
+      message: `Revoke of ${new Date(rev.date).toLocaleDateString('en-IN')} was ${dto.status}${dto.reason ? `: ${dto.reason}` : ''}.`,
+      entity: { type: NOTIFICATION_ENTITY.LEAVE, id: leaveId },
+      metadata: { redirectUrl: `/bd/leaves/${leaveId}`, leaveId, kind: 'leave-revoke-decision', status: dto.status },
+    })
+    .catch(() => undefined);
+
+  return {
+    success: true,
+    message: dto.status === 'approved' ? 'Leave day revoked. Attendance now follows the work done.' : 'Revoke request rejected.',
+    data: updated,
+  };
+}
+
+/** Pending revoke requests the user can decide (approver; admin sees all). */
+async getRevokeRequests(approver: any, query: any = {}) {
+  const approverId = String(approver?.userId || approver?._id || '');
+  return this.data.findWithRevocations(isAdminUser(approver) ? null : approverId, query?.status || 'pending');
 }
 
 async getMyLeaves(

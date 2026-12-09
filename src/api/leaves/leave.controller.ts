@@ -1,4 +1,5 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { RevokeDecisionDto, RevokeLeaveDto } from 'src/dto/leave-revoke.dto';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from 'src/common/guards/jwt-auth.guard';
 import { RoleGuard } from 'src/common/guards/role.guard';
@@ -180,6 +181,42 @@ cancelLeave(
     req.user.userId,
     dto,
   );
+}
+
+@Post('me/:id/revoke')
+@UseGuards(JwtAuthGuard)
+@ApiOperation({
+  summary: 'Revoke Leave: ask to count a day of an approved leave as a working day (after the cancel time)',
+})
+revokeLeave(
+  @Req() req: any,
+  @Param('id') id: string,
+  @Body() dto: RevokeLeaveDto,
+) {
+  return this.logic.requestRevoke(id, req.user.userId, dto);
+}
+
+@Get('revocations')
+@UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+@Roles('Admin', 'bd')
+@RequirePermission(PERMISSIONS.LEAVE.MODULE, PERMISSIONS.LEAVE.ACTIONS.APPROVE)
+@ApiOperation({ summary: 'Revoke leave requests to decide (?status=pending|approved|rejected|all)' })
+revokeRequests(@Req() req: any, @Query() query: any) {
+  return this.logic.getRevokeRequests(req.user, query);
+}
+
+@Patch(':id/revocations/:revocationId/decision')
+@UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+@Roles('Admin', 'bd')
+@RequirePermission(PERMISSIONS.LEAVE.MODULE, PERMISSIONS.LEAVE.ACTIONS.APPROVE)
+@ApiOperation({ summary: 'Approve Revoke / reject a revoke leave request' })
+decideRevoke(
+  @Req() req: any,
+  @Param('id') id: string,
+  @Param('revocationId') revocationId: string,
+  @Body() dto: RevokeDecisionDto,
+) {
+  return this.logic.decideRevoke(id, revocationId, req.user, dto);
 }
 
 @Get('me')

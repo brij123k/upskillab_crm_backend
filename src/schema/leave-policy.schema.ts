@@ -68,6 +68,14 @@ export class LeavePolicy extends Document {
   maxCarryForwardEL: number;
 
   /**
+   * Leave cancel time (HH:mm, 24h). An approved leave can be cancelled until
+   * this time on the first leave day; after that the employee has to ask to
+   * revoke the day. Empty = until the leave day starts (00:00).
+   */
+  @Prop({ trim: true })
+  leaveCancelCutoff?: string;
+
+  /**
    * Active Policy
    */
   @Prop({

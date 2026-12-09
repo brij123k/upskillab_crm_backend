@@ -11,6 +11,30 @@ export enum LeaveStatus {
 export enum LeaveType {
   CL = 'CL',
   EL = 'EL',
+  /** Comp off (earned by working on a week off / holiday) */
+  CO = 'CO',
+}
+
+export enum LeaveRevokeStatus {
+  PENDING = 'pending',
+  APPROVED = 'approved',
+  REJECTED = 'rejected',
+}
+
+/**
+ * "Revoke leave": the employee came to work on a day of an approved leave
+ * after the cancel time had passed. Approved → that day is no longer leave
+ * (balance returned) and attendance follows the work done (KRA).
+ */
+export interface LeaveRevocation {
+  _id?: Types.ObjectId;
+  date: Date;
+  reason: string;
+  status: LeaveRevokeStatus;
+  requestedAt: Date;
+  reviewedBy?: Types.ObjectId;
+  reviewedAt?: Date;
+  reviewRemark?: string;
 }
 
 @Schema({ timestamps: true })
@@ -69,6 +93,22 @@ cancelledAt?: Date;
 
 @Prop()
 cancelReason?: string;
+
+  @Prop({
+    type: [
+      {
+        date: { type: Date, required: true },
+        reason: { type: String, required: true },
+        status: { type: String, enum: Object.values(LeaveRevokeStatus), default: LeaveRevokeStatus.PENDING },
+        requestedAt: { type: Date, default: Date.now },
+        reviewedBy: { type: Types.ObjectId, ref: 'User' },
+        reviewedAt: Date,
+        reviewRemark: String,
+      },
+    ],
+    default: [],
+  })
+  revocations: LeaveRevocation[];
 
 
   createdAt: Date;

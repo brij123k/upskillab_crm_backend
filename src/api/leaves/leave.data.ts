@@ -212,7 +212,7 @@ findAllByApprover(
       query.status = { $in: options.statuses };
     }
 
-    return this.model.find(query).select('leaveFrom leaveTo leaveDate status leaveType').lean();
+    return this.model.find(query).select('leaveFrom leaveTo leaveDate status leaveType subject revocations').lean();
   }
 
   async findEarliestLeaveDate(userId: string) {
@@ -223,6 +223,39 @@ findAllByApprover(
       })
       .sort({ leaveFrom: 1, leaveDate: 1, createdAt: 1 })
       .select('leaveFrom leaveDate')
+      .lean();
+  }
+  /** Sets the fields of one revoke request of a leave. */
+  updateRevocation(leaveId: string, revocationId: string, fields: Record<string, any>) {
+    const set: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) set[`revocations.$.${k}`] = v;
+    return this.model
+      .findOneAndUpdate(
+        { _id: leaveId, 'revocations._id': new Types.ObjectId(revocationId) },
+        { $set: set },
+        { new: true },
+      )
+      .populate('userId', 'name email employeeId role')
+      .populate('approvedBy', 'name email employeeId role')
+      .populate('revocations.reviewedBy', 'name email employeeId');
+  }
+
+  /** Leaves with revoke requests in a status (approverId null = every leave). */
+  findWithRevocations(approverId: string | null, status = 'pending') {
+    const query: any = { 'revocations.0': { $exists: true } };
+    if (status && status !== 'all') query.revocations = { $elemMatch: { status } };
+    if (approverId) {
+      query.$or = [
+        { reportToUserId: new Types.ObjectId(approverId) },
+        { reportToUserIds: new Types.ObjectId(approverId) },
+      ];
+    }
+    return this.model
+      .find(query)
+      .populate('userId', 'name email employeeId')
+      .populate('revocations.reviewedBy', 'name email employeeId')
+      .sort({ updatedAt: -1 })
+      .limit(500)
       .lean();
   }
 }

@@ -67,6 +67,17 @@ export class UserLeaveBalance extends Document {
   encashedEL: number;
 
   /**
+   * Comp off available (earned by working on a week off / holiday with the
+   * KRA complete). Carried to the next year; can be used any time.
+   */
+  @Prop({ default: 0, min: 0 })
+  availableCompOff: number;
+
+  /** Total comp off earned (this year's balance document). */
+  @Prop({ default: 0, min: 0 })
+  earnedCompOff: number;
+
+  /**
    * Last Month Credited
    *
    * Used to prevent duplicate monthly credit.

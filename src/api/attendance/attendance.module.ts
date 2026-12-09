@@ -24,23 +24,33 @@ import {
   AttendanceRecheckData,
 } from './attendance-recheck.data';
 import { HolidayModule } from '../holiday/holiday.module';
+import { UserLeaveBalanceModule } from '../leaves/user-leave-balance/user-leave-balance.module';
+import { CommonModule } from 'src/common/services/common.module';
+import { User, UserSchema } from 'src/schema/user.schema';
+import { Profile, ProfileSchema } from 'src/schema/profile.schema';
 @Module({
   imports: [
     KraModule,
     ProfileModule,
     LeaveModule,
     HolidayModule,
+    UserLeaveBalanceModule,
+    CommonModule,
     MongooseModule.forFeature([
       { name: Attendance.name, schema: AttendanceSchema },
+      { name: User.name, schema: UserSchema },
+      { name: Profile.name, schema: ProfileSchema },
       {
         name: AttendanceRecheckRequest.name,
         schema: AttendanceRecheckRequestSchema,
       },
     ]),
   ],
+  // Recheck first: its static paths (GET /attendance/recheck, /recheck/me) must
+  // be matched before AttendanceController's catch-all GET /attendance/:id.
   controllers: [
-    AttendanceController,
     AttendanceRecheckController,
+    AttendanceController,
   ],
 
   providers: [
