@@ -44,6 +44,12 @@ export class LettersController {
     return this.service.employeeData(id, req.user);
   }
 
+  @Get('annexure/:id')
+  @ApiOperation({ summary: 'Annexure I – compensation details of the current salary structure (own, or HR)' })
+  annexure(@Param('id') id: string, @Req() req: any) {
+    return this.service.annexureData(id, req.user);
+  }
+
   /* offer letter → joining */
 
   @Post('offer/:id')

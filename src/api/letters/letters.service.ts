@@ -152,6 +152,33 @@ export class LettersService {
     if (!allowed.some((a) => this.can(user, a))) throw new ForbiddenException('You cannot create HR letters');
     if (!isId(employeeId)) throw new BadRequestException('Invalid employee');
     await this.userLogic.assertCanManageUser(user, employeeId);
+    return this.buildEmployeeData(employeeId, user);
+  }
+
+  /**
+   * Annexure I (compensation details) of an employee's current approved salary
+   * structure. The employee can print their own; HR (letter / payroll
+   * permissions) can print it for anyone in their scope.
+   */
+  async annexureData(employeeId: string, user: any) {
+    if (!isId(employeeId)) throw new BadRequestException('Invalid employee');
+    const own = this.me(user) === String(employeeId);
+    if (!own) {
+      const letters = [LETTER_PERMISSIONS.OFFER, LETTER_PERMISSIONS.JOINING, LETTER_PERMISSIONS.PROMOTION, LETTER_PERMISSIONS.RELIEVING];
+      const ok = letters.some((a) => this.can(user, a)) || hasPermission(user, 'payroll', 'read') || hasPermission(user, 'user', 'onboarding');
+      if (!ok) throw new ForbiddenException('You cannot view salary details of other employees');
+      await this.userLogic.assertCanManageUser(user, employeeId);
+    }
+    const d: any = await this.buildEmployeeData(employeeId, user);
+    if (!d.salary) throw new NotFoundException('This employee has no approved salary structure yet');
+    return {
+      employee: d.employee,
+      salary: d.salary,
+      designation: d.offerLetter?.designation || d.employee.designation,
+    };
+  }
+
+  private async buildEmployeeData(employeeId: string, user: any) {
     const u = await this.findUser(employeeId);
     const p: any = await this.profileModel
       .findOne({ userId: u._id })
@@ -204,6 +231,8 @@ export class LettersService {
             employerContributions: (b.employerContributions || []).map((l: any) => ({ name: l.name, monthly: l.monthly, annual: l.annual, inCtc: !!l.inCtc })),
             employerPfInCtc: !!b.employerPfInCtc,
             pfCategory: b.pfCategory || null,
+            // the whole breakup, for Annexure I (monthly + annual, Gross, Total CTC, Net)
+            breakup: b,
           }
         : null,
       onboardingStatus: u.onboarding?.status || 'not_shared',
