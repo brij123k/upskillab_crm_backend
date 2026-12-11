@@ -133,18 +133,9 @@ create(
   }
 
 @Patch(':id/decision')
-@UseGuards(
-  JwtAuthGuard,
-  RoleGuard,
-  PermissionGuard,
-)
-@Roles('Admin', 'bd')
-@RequirePermission(
-  PERMISSIONS.LEAVE.MODULE,
-  PERMISSIONS.LEAVE.ACTIONS.APPROVE,
-)
+@UseGuards(JwtAuthGuard)
 @ApiOperation({
-  summary: 'Approve / Reject Leave',
+  summary: 'Approve / Reject Leave (admins; seniors of the employee with leave:approve)',
 })
 decision(
   @Param('id')
@@ -158,7 +149,7 @@ decision(
 ) {
   return this.logic.decideLeave(
     id,
-    req.user.userId,
+    req.user,
     dto,
   );
 }
@@ -197,18 +188,14 @@ revokeLeave(
 }
 
 @Get('revocations')
-@UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
-@Roles('Admin', 'bd')
-@RequirePermission(PERMISSIONS.LEAVE.MODULE, PERMISSIONS.LEAVE.ACTIONS.APPROVE)
+@UseGuards(JwtAuthGuard)
 @ApiOperation({ summary: 'Revoke leave requests to decide (?status=pending|approved|rejected|all)' })
 revokeRequests(@Req() req: any, @Query() query: any) {
   return this.logic.getRevokeRequests(req.user, query);
 }
 
 @Patch(':id/revocations/:revocationId/decision')
-@UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
-@Roles('Admin', 'bd')
-@RequirePermission(PERMISSIONS.LEAVE.MODULE, PERMISSIONS.LEAVE.ACTIONS.APPROVE)
+@UseGuards(JwtAuthGuard)
 @ApiOperation({ summary: 'Approve Revoke / reject a revoke leave request' })
 decideRevoke(
   @Req() req: any,
@@ -235,39 +222,28 @@ myLeaves(
 }
 
 @Get('requests')
-@UseGuards(
-  JwtAuthGuard,
-  RoleGuard,
-  PermissionGuard,
-)
-@Roles('Admin', 'bd')
-@RequirePermission(
-  PERMISSIONS.LEAVE.MODULE,
-  PERMISSIONS.LEAVE.ACTIONS.APPROVE,
-)
+@UseGuards(JwtAuthGuard)
 @ApiOperation({
-  summary: 'Get Leave Requests For Approval',
+  summary: 'Leave requests the user can see (admins: all; others: everyone below them)',
 })
 getRequests(
   @Req() req: any,
   @Query() query: any,
 ) {
   return this.logic.getLeaveRequests(
-    req.user.userId,
+    req.user,
     query,
   );
 }
+
+@Get('requests-access')
+@UseGuards(JwtAuthGuard)
+@ApiOperation({ summary: 'Can the user see / approve team leave requests' })
+requestsAccess(@Req() req: any) {
+  return this.logic.getLeaveRequestAccess(req.user);
+}
 @Get('requests/:id')
-@UseGuards(
-  JwtAuthGuard,
-  RoleGuard,
-  PermissionGuard,
-)
-@Roles('Admin', 'bd')
-@RequirePermission(
-  PERMISSIONS.LEAVE.MODULE,
-  PERMISSIONS.LEAVE.ACTIONS.APPROVE,
-)
+@UseGuards(JwtAuthGuard)
 @ApiOperation({
   summary: 'Get Leave Request By Id',
 })
@@ -278,7 +254,7 @@ getRequestById(
   id: string,
 ) {
   return this.logic.getLeaveRequestById(
-    req.user.userId,
+    req.user,
     id,
   );
 }

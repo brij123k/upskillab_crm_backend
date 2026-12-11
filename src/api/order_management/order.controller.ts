@@ -32,6 +32,7 @@ import { PendingCreditService } from './credits/pending-credit.service';
 import { PendingCreditNotificationService } from './credits/pending-credit-notification.service';
 import { OrderTargetReportService } from './reports/order-target-report.service';
 import { OrderLmsService } from './lms/order-lms.service';
+import { RazorpaySubscriptionService } from './razorpay/razorpay-subscription.service';
 @ApiTags('Order')
 @Controller('order')
 export class OrderController {
@@ -41,6 +42,7 @@ export class OrderController {
         private readonly pendingCreditNotifications: PendingCreditNotificationService,
         private readonly targetReport: OrderTargetReportService,
         private readonly lms: OrderLmsService,
+        private readonly razorpay: RazorpaySubscriptionService,
     ) { }
 
     /**
@@ -279,15 +281,27 @@ export class OrderController {
         }
         const approvedBy = req.user.userId;
         const result: any = await this.service.approveOrder(id, approvedBy);
-        if (!body?.createLmsUser) return result;
-        let lms: any;
+
+        // Subscription plans → Razorpay autopay (a failure does not undo the approval;
+        // the admin can retry with POST /razorpay/subscriptions/:orderId).
+        let razorpay: any;
         try {
-            lms = await this.lms.send(id, approvedBy, body.lmsBatchId || undefined);
+            razorpay = await this.razorpay.createForOrder(id);
         } catch (e: any) {
-            lms = { ok: false, status: 'failed', error: e?.message, message: `Could not create the LMS user: ${e?.message}` };
+            razorpay = { ok: false, results: [], message: `Could not create the Razorpay subscription: ${e?.message}` };
         }
+
+        let lms: any;
+        if (body?.createLmsUser) {
+            try {
+                lms = await this.lms.send(id, approvedBy, body.lmsBatchId || undefined);
+            } catch (e: any) {
+                lms = { ok: false, status: 'failed', error: e?.message, message: `Could not create the LMS user: ${e?.message}` };
+            }
+        }
+        const extras = { razorpayResult: razorpay, ...(lms ? { lmsResult: lms } : {}) };
         const plain = result?.toObject ? result.toObject() : result;
-        return plain && typeof plain === 'object' ? { ...plain, lmsResult: lms } : { result: plain, lmsResult: lms };
+        return plain && typeof plain === 'object' ? { ...plain, ...extras } : { result: plain, ...extras };
     }
 
     /** Send (or re-send after a failure) an approved order to Upskillab to create the LMS student. Admin only. */

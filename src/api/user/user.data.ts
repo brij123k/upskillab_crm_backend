@@ -48,12 +48,17 @@ export class UserData {
     return query;
   }
 
+  /** Case-insensitive exact email match (emails are typed by hand at login). */
+  private emailQuery(email: string) {
+    const e = String(email || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return { email: { $regex: `^${e}$`, $options: 'i' } };
+  }
   findByEmail(email: string) {
-    return this.userModel.findOne({ email }).populate('role');
+    return this.userModel.findOne(this.emailQuery(email)).populate('role');
   }
   findByEmailWithRole(email: string) {
   return this.userModel
-    .findOne({ email })
+    .findOne(this.emailQuery(email))
     .populate('role');
 }
   findById(id: string) {

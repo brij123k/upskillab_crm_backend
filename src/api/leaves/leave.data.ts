@@ -3,6 +3,8 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { LeaveRequest, LeaveStatus, LeaveType } from 'src/schema/leave.schema';
 
+export type LeaveScope = { userIds: string[]; approverId?: string; excludeUserId?: string };
+
 export class LeaveData {
   constructor(
     @InjectModel(LeaveRequest.name)
@@ -79,6 +81,12 @@ export class LeaveData {
       ];
     }
     if (filters.createdBy) query.createdBy = new Types.ObjectId(filters.createdBy);
+    // Viewer scope (set by the service, never from the query string): leaves of
+    // these users, or old leaves that named the viewer as approver.
+    if (filters.__scope) {
+      const scope = filters.__scope as LeaveScope;
+      query.$and = [...(query.$and || []), this.scopeQuery(scope)];
+    }
     if (filters.status) query.status = filters.status;
     if (filters.leaveType) query.leaveType = filters.leaveType;
 
@@ -133,6 +141,23 @@ export class LeaveData {
         totalPages: Math.ceil(total / limit),
       },
     };
+  }
+
+  private scopeQuery(scope: LeaveScope) {
+    const or: any[] = [{ userId: { $in: scope.userIds.map((id) => new Types.ObjectId(id)) } }];
+    if (scope.approverId) {
+      const me = new Types.ObjectId(scope.approverId);
+      or.push({ reportToUserId: me }, { reportToUserIds: me });
+    }
+    const q: any = { $or: or };
+    if (scope.excludeUserId) q.userId = { $ne: new Types.ObjectId(scope.excludeUserId) };
+    return q;
+  }
+
+  /** Leave requests a viewer may see (scope null = every leave, for admins). */
+  findAllScoped(scope: LeaveScope | null, filters: any = {}) {
+    const { __scope, ...rest } = filters || {};
+    return this.findAll(scope ? { ...rest, __scope: scope } : rest);
   }
 
   findAllByUser(userId: string, filters: any = {}) {
@@ -240,16 +265,11 @@ findAllByApprover(
       .populate('revocations.reviewedBy', 'name email employeeId');
   }
 
-  /** Leaves with revoke requests in a status (approverId null = every leave). */
-  findWithRevocations(approverId: string | null, status = 'pending') {
+  /** Leaves with revoke requests in a status (scope null = every leave). */
+  findWithRevocations(scope: LeaveScope | null, status = 'pending') {
     const query: any = { 'revocations.0': { $exists: true } };
     if (status && status !== 'all') query.revocations = { $elemMatch: { status } };
-    if (approverId) {
-      query.$or = [
-        { reportToUserId: new Types.ObjectId(approverId) },
-        { reportToUserIds: new Types.ObjectId(approverId) },
-      ];
-    }
+    if (scope) query.$and = [this.scopeQuery(scope)];
     return this.model
       .find(query)
       .populate('userId', 'name email employeeId')

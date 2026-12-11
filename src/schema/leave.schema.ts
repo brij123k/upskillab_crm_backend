@@ -45,7 +45,9 @@ export class LeaveRequest extends Document {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   createdBy: Types.ObjectId;
 
-  @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
+  // Approvers at the time of applying: the Admin-role users. Seniors in the
+  // reporting chain see the leave too (worked out live from profiles).
+  @Prop({ type: Types.ObjectId, ref: 'User', index: true })
   reportToUserId: Types.ObjectId;
 
   @Prop({ type: [{ type: Types.ObjectId, ref: 'User' }], default: [] })

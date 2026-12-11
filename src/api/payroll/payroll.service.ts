@@ -26,6 +26,8 @@ import {
 import {
   DEFAULT_COMPONENTS,
   DEFAULT_STATUTORY,
+  DEFAULT_PF_INCLUDED_IN_CTC,
+  DEFAULT_PF_MIN_BASIC,
   PayrollRules,
   SalaryInput,
   calculateSalary,
@@ -154,8 +156,17 @@ export class PayrollService {
         s = await this.settingsModel.findOne({ companyId: PAYROLL_COMPANY_ID }).lean(); // created concurrently
       }
     }
-    // Settings saved before the auto-TDS rule existed get the default.
-    const statutory = { ...s.statutory, tds: s.statutory?.tds || DEFAULT_STATUTORY.tds };
+    // Settings saved before a rule existed get its default (auto TDS, PF
+    // minimum Basic, employer PF inside the CTC).
+    const statutory = {
+      ...s.statutory,
+      pf: {
+        ...s.statutory?.pf,
+        minBasic: s.statutory?.pf?.minBasic ?? DEFAULT_PF_MIN_BASIC,
+        includedInCtc: s.statutory?.pf?.includedInCtc ?? DEFAULT_PF_INCLUDED_IN_CTC,
+      },
+      tds: s.statutory?.tds || DEFAULT_STATUTORY.tds,
+    };
     return { version: s.version, components: s.components, statutory, updatedAt: s.updatedAt };
   }
 
@@ -179,8 +190,10 @@ export class PayrollService {
         enabled: s.pf?.enabled !== false,
         employeeRate: Number(s.pf?.employeeRate ?? 12),
         employerRate: Number(s.pf?.employerRate ?? 12),
-        wageCeiling: Number(s.pf?.wageCeiling ?? 15000),
+        wageCeiling: Number(s.pf?.wageCeiling ?? 25000),
         capAtCeiling: s.pf?.capAtCeiling !== false,
+        minBasic: Number(s.pf?.minBasic ?? DEFAULT_PF_MIN_BASIC),
+        includedInCtc: s.pf?.includedInCtc === undefined ? DEFAULT_PF_INCLUDED_IN_CTC : s.pf.includedInCtc !== false,
       },
       esi: {
         enabled: s.esi?.enabled !== false,

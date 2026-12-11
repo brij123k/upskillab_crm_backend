@@ -17,10 +17,11 @@ import {
   SalaryTemplateSchema,
 } from 'src/schema/payroll/payroll.schema';
 import { User, UserSchema } from 'src/schema/user.schema';
-import { DEFAULT_COMPONENTS, DEFAULT_STATUTORY, PayrollRules, calculateSalary, validateRules } from './payroll-calc';
+import { PayrollRules, calculateSalary, validateRules } from './payroll-calc';
 import { PayrollService } from './payroll.service';
+import { LEGACY_COMPONENTS, LEGACY_STATUTORY } from './payroll-test-legacy-rules';
 
-const RULES: PayrollRules = { version: 1, components: DEFAULT_COMPONENTS, statutory: DEFAULT_STATUTORY };
+const RULES: PayrollRules = { version: 1, components: LEGACY_COMPONENTS, statutory: LEGACY_STATUTORY };
 
 describe('CTC breakup (pure)', () => {
   it('splits CTC by the client table: Basic 40, HRA 20, Special 25, Conveyance 5, Medical 5, Other 5', () => {
@@ -67,14 +68,14 @@ describe('CTC breakup (pure)', () => {
 
   it('PF opt-out and uncapped PF', () => {
     expect(calculateSalary(RULES, { annualCtc: 600000, pfApplicable: false }).deductions.find((d) => d.key === 'pf')).toBeUndefined();
-    const uncapped = calculateSalary({ ...RULES, statutory: { ...DEFAULT_STATUTORY, pf: { ...DEFAULT_STATUTORY.pf, capAtCeiling: false } } }, { annualCtc: 600000 });
+    const uncapped = calculateSalary({ ...RULES, statutory: { ...LEGACY_STATUTORY, pf: { ...LEGACY_STATUTORY.pf, capAtCeiling: false } } }, { annualCtc: 600000 });
     expect(uncapped.deductions.find((d) => d.key === 'pf')!.monthly).toBe(2400);
   });
 
   it('rules validation: components must total 100%', () => {
-    expect(validateRules({ components: DEFAULT_COMPONENTS, statutory: DEFAULT_STATUTORY })).toEqual([]);
-    const bad = DEFAULT_COMPONENTS.map((c) => (c.key === 'basic' ? { ...c, percent: 45 } : c));
-    expect(validateRules({ components: bad, statutory: DEFAULT_STATUTORY })[0]).toContain('105%');
+    expect(validateRules({ components: LEGACY_COMPONENTS, statutory: LEGACY_STATUTORY })).toEqual([]);
+    const bad = LEGACY_COMPONENTS.map((c) => (c.key === 'basic' ? { ...c, percent: 45 } : c));
+    expect(validateRules({ components: bad, statutory: LEGACY_STATUTORY })[0]).toContain('105%');
   });
 });
 
@@ -114,11 +115,16 @@ describe('salary structures (database)', () => {
 
   it('creates default rules on first use; only permitted users can change them', async () => {
     const rules = await service.getSettings(ADMIN);
-    expect(rules.components.map((c: any) => c.percent)).toEqual([40, 20, 25, 5, 5, 5]);
+    // New default split (% of gross) with employer PF inside the CTC
+    expect(rules.components.map((c: any) => c.percent)).toEqual([50, 25, 20, 5]);
+    expect(rules.statutory.pf).toMatchObject({ wageCeiling: 25000, minBasic: 15000, includedInCtc: true });
     await expect(service.updateSettings({ components: rules.components, statutory: rules.statutory }, VIEWER)).rejects.toThrow('permission');
     await expect(
       service.updateSettings({ components: [{ key: 'basic', name: 'Basic', percent: 50, pfEligible: true }], statutory: rules.statutory }, ADMIN),
     ).rejects.toThrow('100%');
+    // The rest of this file checks the old method (still selectable in Salary rules)
+    const saved: any = await service.updateSettings({ components: LEGACY_COMPONENTS, statutory: LEGACY_STATUTORY } as any, ADMIN);
+    expect(saved.statutory.pf).toMatchObject({ includedInCtc: false, minBasic: 0, wageCeiling: 15000 });
   });
 
   it('onboarding approval saves an approved structure and sets the monthly salary', async () => {

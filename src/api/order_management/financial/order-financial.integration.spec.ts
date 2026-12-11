@@ -254,6 +254,12 @@ beforeAll(async () => {
     financial,
     new OrderInvoiceService(m.Order, emailStub),
     leadHistoryStub,
+    // Razorpay is not part of these tests.
+    {
+      createForOrder: async () => ({ ok: true, results: [] }),
+      releaseUnauthorized: async () => ({ released: [], locked: [] }),
+      syncContact: async () => undefined,
+    } as any,
   );
   pendingCredits = new PendingCreditService(m.Order, userLogicStub);
   notificationCalls = [];
@@ -588,10 +594,18 @@ describe('order create / update / approve', () => {
     const id = order._id.toString();
     await orderService.approveOrder(id, ADMIN);
 
-    // generic update of approved order is still blocked (existing rule)
+    // approved order: only the student's details can be edited, by an admin / approver
+    const edited: any = await orderService.update(id, { city: 'Pune', remarks: 'edited' }, adminUser);
+    expect(edited).toMatchObject({ city: 'Pune', remarks: 'edited' });
     await expect(
-      orderService.update(id, { city: 'X' }, adminUser),
-    ).rejects.toThrow('Cannot update approved order');
+      orderService.update(id, { finalFee: 90000 }, adminUser),
+    ).rejects.toThrow('cannot be changed on an approved order');
+    await expect(
+      orderService.update(id, { courseName: 'Other course' }, adminUser),
+    ).rejects.toThrow('cannot be changed on an approved order');
+    await expect(
+      orderService.update(id, { city: 'Delhi' }, bdUser()),
+    ).rejects.toThrow('Edit approved orders');
     // financial change on an approved order requires the approve permission
     await expect(
       orderService.updateFinancials(
@@ -2240,8 +2254,12 @@ describe('registration orders become the admission in place', () => {
     expect(mgr.managerApproved).toBe(true);
     const regApproved: any = await orderService.approveOrder(id, ADMIN);
     expect(regApproved.Approved).toBe(true);
-    // An approved registration is not editable, except to complete it as the admission.
-    await expect(orderService.update(id, { remarks: 'x' }, bdUser())).rejects.toThrow('Cannot update approved order');
+    // An approved registration: a counsellor cannot edit it (except to complete it as the admission);
+    // an admin may only change the student's details.
+    await expect(orderService.update(id, { remarks: 'x' }, bdUser())).rejects.toThrow('Edit approved orders');
+    await expect(
+      orderService.update(id, { registrationAmount: 9000 }, { userId: ADMIN, roleName: 'Admin', permissions: fullPermissions }),
+    ).rejects.toThrow('cannot be changed on an approved order');
 
     // More than the fee, or nothing, is refused.
     await expect(

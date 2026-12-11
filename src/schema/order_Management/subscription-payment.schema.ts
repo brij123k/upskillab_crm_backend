@@ -23,6 +23,10 @@ export class SubscriptionPayment {
   @Prop({ required: true, index: true })
   eventType: string;
 
+  /** Cashfree (legacy) | Razorpay */
+  @Prop()
+  gateway?: string;
+
   @Prop()
   paymentId?: string;
 

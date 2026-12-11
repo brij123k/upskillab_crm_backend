@@ -248,6 +248,10 @@ export class SubscriptionEntry {
   @Prop({ default: 'Cashfree' })
   gateway: string;
 
+  /** Razorpay: link the student opens to set up the autopay mandate. */
+  @Prop()
+  authLink: string;
+
   @Prop({ required: true, min: 0 })
   installmentAmount: number;
 

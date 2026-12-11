@@ -11,7 +11,10 @@ export interface SalaryComponentRule {
   /** Stable id, e.g. "basic". */
   key: string;
   name: string;
-  /** % of CTC. All components together must be exactly 100. */
+  /**
+   * % of gross salary (CTC minus employer PF when employer PF is included in
+   * the CTC; the whole CTC otherwise). All components together must be 100.
+   */
   percent: number;
   /** Counted in the PF wage (normally only Basic). */
   pfEligible: boolean;
@@ -42,10 +45,21 @@ export interface StatutoryRules {
     employeeRate: number;
     /** Employer share, % of PF wage (shown as employer contribution). */
     employerRate: number;
-    /** Statutory wage ceiling (₹15,000 today). */
+    /** PF wage cap: PF is never calculated on more Basic than this (₹25,000 policy). */
     wageCeiling: number;
     /** true = PF on min(PF wage, ceiling); false = PF on the full PF wage. */
     capAtCeiling: boolean;
+    /**
+     * Monthly Basic (PF wage) from which PF applies (₹15,000 policy). Below it
+     * there is no employee / employer PF and the auto TDS (% of Basic) applies.
+     * 0 = PF for every Basic.
+     */
+    minBasic?: number;
+    /**
+     * true (policy) = employer PF is part of the CTC: Gross = CTC − employer PF.
+     * false = old method: Gross = CTC, employer PF paid on top of the CTC.
+     */
+    includedInCtc?: boolean;
   };
   esi: {
     enabled: boolean;
@@ -62,8 +76,9 @@ export interface StatutoryRules {
   };
   tds?: {
     /**
-     * Employees who did not opt for PF get this % of gross deducted as TDS
-     * automatically (unless a manual monthly TDS is set). Client rule: 2%.
+     * Auto TDS when there is no PF (Basic below the PF minimum, or PF not opted)
+     * unless a manual monthly TDS is set. Client rule: 2% of Basic.
+     * (Old method – employer PF outside CTC – takes it on gross.)
      */
     noPfPercent: number;
   };
@@ -75,21 +90,32 @@ export interface PayrollRules {
   statutory: StatutoryRules;
 }
 
+/** Starting split (% of gross). HR changes it in Payroll → Salary rules. */
 export const DEFAULT_COMPONENTS: SalaryComponentRule[] = [
-  { key: 'basic', name: 'Basic Salary', percent: 40, pfEligible: true },
-  { key: 'hra', name: 'House Rent Allowance (HRA)', percent: 20, pfEligible: false },
-  { key: 'special', name: 'Special Allowance', percent: 25, pfEligible: false, balancing: true },
+  { key: 'basic', name: 'Basic Salary', percent: 50, pfEligible: true },
+  { key: 'hra', name: 'House Rent Allowance (HRA)', percent: 25, pfEligible: false },
+  { key: 'special', name: 'Special Allowance', percent: 20, pfEligible: false, balancing: true },
   { key: 'conveyance', name: 'Conveyance Allowance', percent: 5, pfEligible: false },
-  { key: 'medical', name: 'Medical Allowance', percent: 5, pfEligible: false },
-  { key: 'other', name: 'Other Allowance', percent: 5, pfEligible: false },
 ];
+
+/** PF policy defaults, also used for settings saved before these fields existed. */
+export const DEFAULT_PF_MIN_BASIC = 15000;
+export const DEFAULT_PF_INCLUDED_IN_CTC = true;
 
 /**
  * Starting statutory values. HR must confirm them (and add the states where
  * employees work) in Payroll → Salary rules; PT differs by state.
  */
 export const DEFAULT_STATUTORY: StatutoryRules = {
-  pf: { enabled: true, employeeRate: 12, employerRate: 12, wageCeiling: 15000, capAtCeiling: true },
+  pf: {
+    enabled: true,
+    employeeRate: 12,
+    employerRate: 12,
+    wageCeiling: 25000,
+    capAtCeiling: true,
+    minBasic: DEFAULT_PF_MIN_BASIC,
+    includedInCtc: DEFAULT_PF_INCLUDED_IN_CTC,
+  },
   esi: { enabled: true, employeeRate: 0.75, employerRate: 3.25, grossLimit: 21000 },
   pt: {
     enabled: true,
@@ -139,7 +165,17 @@ export interface BreakupLine {
   monthly: number;
   annual: number;
   note?: string;
+  /** Employer contribution that is part of the CTC (employer PF under the policy). */
+  inCtc?: boolean;
 }
+
+/**
+ * pf        – PF on the actual Basic
+ * pf_capped – PF on the capped Basic (Basic above the PF wage cap)
+ * tds       – no PF (Basic below the PF minimum or PF not opted): auto TDS instead
+ * none      – no PF and no auto TDS (PF switched off company-wide)
+ */
+export type PfCategory = 'pf' | 'pf_capped' | 'tds' | 'none';
 
 export interface SalaryBreakup {
   annualCtc: number;
@@ -159,9 +195,22 @@ export interface SalaryBreakup {
   esiApplicable: boolean;
   ptState: string | null;
   rulesVersion: number;
-  /** TDS was calculated automatically (employee did not opt for PF). */
+  /** TDS was calculated automatically (no PF). */
   tdsAuto?: boolean;
   insuranceAnnual?: number;
+  /** Which PF / TDS rule applied (decided from the resulting monthly Basic). */
+  pfCategory?: PfCategory;
+  /** Employer PF is inside the CTC (Gross = CTC − employer PF). */
+  employerPfInCtc?: boolean;
+  /** Auto TDS base: 'basic' (policy) or 'gross' (old method). */
+  tdsBasis?: 'basic' | 'gross';
+  /** Monthly Basic (sum of PF-eligible components). */
+  basicMonthly?: number;
+  /** Gross + employer contributions that are part of the CTC (= monthly CTC). */
+  totalCtcMonthly?: number;
+  totalCtcAnnual?: number;
+  /** One line explaining the PF / TDS rule used, for the UI. */
+  categoryNote?: string;
 }
 
 const r =(n: number) => Math.round(n);
@@ -171,7 +220,7 @@ export function validateRules(rules: Pick<PayrollRules, 'components' | 'statutor
   const comps = rules.components || [];
   if (!comps.length) errors.push('Add at least one salary component');
   const total = Math.round(comps.reduce((s, c) => s + Number(c.percent || 0), 0) * 100) / 100;
-  if (total !== 100) errors.push(`Salary components must add up to 100% of CTC (now ${total}%)`);
+  if (total !== 100) errors.push(`Salary components must add up to 100% of gross salary (now ${total}%)`);
   const keys = new Set<string>();
   for (const c of comps) {
     if (!c.key || !/^[a-z0-9_]+$/.test(c.key)) errors.push(`Invalid component key "${c.key}" (use lowercase letters, numbers, _)`);
@@ -186,7 +235,10 @@ export function validateRules(rules: Pick<PayrollRules, 'components' | 'statutor
   const s = rules.statutory;
   const pct = (v: any) => Number(v) >= 0 && Number(v) <= 100;
   if (!pct(s?.pf?.employeeRate) || !pct(s?.pf?.employerRate)) errors.push('PF rates must be between 0 and 100');
-  if (!(Number(s?.pf?.wageCeiling) >= 0)) errors.push('PF wage ceiling must be 0 or more');
+  if (!(Number(s?.pf?.wageCeiling) >= 0)) errors.push('PF wage cap must be 0 or more');
+  if (s?.pf?.minBasic !== undefined && !(Number(s.pf.minBasic) >= 0)) errors.push('Minimum Basic for PF must be 0 or more');
+  if (s?.pf?.capAtCeiling !== false && Number(s?.pf?.minBasic || 0) > Number(s?.pf?.wageCeiling || 0) && Number(s?.pf?.wageCeiling) > 0)
+    errors.push('Minimum Basic for PF cannot be above the PF wage cap');
   if (!pct(s?.esi?.employeeRate) || !pct(s?.esi?.employerRate)) errors.push('ESI rates must be between 0 and 100');
   if (!(Number(s?.esi?.grossLimit) >= 0)) errors.push('ESI gross limit must be 0 or more');
   if (s?.tds && !pct(s.tds.noPfPercent)) errors.push('Auto TDS % (PF not opted) must be between 0 and 100');
@@ -221,43 +273,163 @@ export function professionalTax(rules: StatutoryRules, state: string | null | un
   return { amount, state: rule.state };
 }
 
+const inrText = (n: number) => `₹${Math.round(n).toLocaleString('en-IN')}`;
+/** Float tolerance for the ₹15,000 / ₹25,000 boundaries. */
+const EPS = 1e-6;
+
+/**
+ * Splits a monthly gross into the components (% of gross), rounded to the
+ * rupee; the balancing component (or the last one) takes the rounding
+ * difference so the components add up to the gross exactly.
+ */
+function splitGross(comps: SalaryComponentRule[], gross: number): BreakupLine[] {
+  const earnings: BreakupLine[] = comps.map((c) => ({
+    key: c.key,
+    name: c.name,
+    percent: Number(c.percent),
+    monthly: r((gross * Number(c.percent)) / 100),
+    annual: 0,
+  }));
+  const diff = gross - earnings.reduce((s, e) => s + e.monthly, 0);
+  if (diff && earnings.length) {
+    const idx = comps.findIndex((c) => c.balancing);
+    earnings[idx >= 0 ? idx : earnings.length - 1].monthly += diff;
+  }
+  earnings.forEach((e) => (e.annual = e.monthly * 12));
+  return earnings;
+}
+
+/** Monthly PF rule settings with the policy defaults filled in. */
+export function pfPolicy(st: StatutoryRules) {
+  const pf = st.pf || ({} as StatutoryRules['pf']);
+  return {
+    enabled: pf.enabled !== false,
+    employeeRate: Number(pf.employeeRate ?? 12),
+    employerRate: Number(pf.employerRate ?? 12),
+    cap: pf.capAtCeiling !== false && Number(pf.wageCeiling) > 0 ? Number(pf.wageCeiling) : Infinity,
+    minBasic: Math.max(0, Number(pf.minBasic ?? DEFAULT_PF_MIN_BASIC)),
+    includedInCtc: pf.includedInCtc ?? DEFAULT_PF_INCLUDED_IN_CTC,
+  };
+}
+
+/**
+ * Decides the PF / TDS category from the RESULTING monthly Basic and the
+ * employer PF that is taken out of the CTC.
+ *
+ * With employer PF inside the CTC (b = Basic share of gross, e = employer rate):
+ *   PF on actual Basic:  Gross = CTC / (1 + e·b),  Basic = b·Gross
+ *   PF on capped Basic:  Gross = CTC − e·cap,      Basic = b·Gross   (when that Basic > cap)
+ * PF applies when that Basic ≥ the PF minimum (₹15,000 → PF, ₹14,999.99 → TDS).
+ * Otherwise: no PF, Gross = CTC, auto TDS on Basic.
+ */
+function resolvePf(monthlyCtc: number, basicShare: number, p: ReturnType<typeof pfPolicy>, pfWanted: boolean) {
+  if (!pfWanted || basicShare <= 0) return { category: 'none' as PfCategory, employerPfExact: 0, pfWageExact: 0 };
+  const e = p.employerRate / 100;
+  let basic = (basicShare * monthlyCtc) / (1 + e * basicShare);
+  let pfWage = basic;
+  let capped = false;
+  if (basic > p.cap + EPS) {
+    capped = true;
+    pfWage = p.cap;
+    basic = basicShare * (monthlyCtc - e * p.cap);
+  }
+  if (basic + EPS < p.minBasic) return { category: 'tds' as PfCategory, employerPfExact: 0, pfWageExact: 0 };
+  return { category: (capped ? 'pf_capped' : 'pf') as PfCategory, employerPfExact: e * pfWage, pfWageExact: pfWage };
+}
+
 export function calculateSalary(rules: PayrollRules, input: SalaryInput): SalaryBreakup {
   const annualCtc = Math.max(0, r(Number(input.annualCtc) || 0));
   const monthlyCtc = r(annualCtc / 12);
   const comps = rules.components;
-
-  // Earnings: % of monthly CTC, rounded to the rupee; the balancing component
-  // (or the last one) takes the rounding difference so the total is exact.
-  const earnings: BreakupLine[] = comps.map((c) => {
-    const monthly = r((monthlyCtc * Number(c.percent)) / 100);
-    return { key: c.key, name: c.name, percent: Number(c.percent), monthly, annual: 0 };
-  });
-  const diff = monthlyCtc - earnings.reduce((s, e) => s + e.monthly, 0);
-  if (diff && earnings.length) {
-    const idx = Math.max(0, comps.findIndex((c) => c.balancing));
-    const target = comps.some((c) => c.balancing) ? idx : earnings.length - 1;
-    earnings[target].monthly += diff;
-  }
-  earnings.forEach((e) => (e.annual = e.monthly * 12));
-  const grossMonthly = earnings.reduce((s, e) => s + e.monthly, 0);
-
   const st = rules.statutory;
+  const pfp = pfPolicy(st);
+  const basicShare = comps.filter((c) => c.pfEligible).reduce((s, c) => s + Number(c.percent || 0), 0) / 100;
+  const pfOptedIn = input.pfApplicable !== false;
+  const noPfPercent = Number(st.tds?.noPfPercent ?? 2);
+
   const deductions: BreakupLine[] = [];
   const employerContributions: BreakupLine[] = [];
 
-  // PF: % of PF-eligible wage (Basic), optionally capped at the ceiling
-  const pfWageFull = earnings.filter((e) => comps.find((c) => c.key === e.key)?.pfEligible).reduce((s, e) => s + e.monthly, 0);
-  const pfApplicable = st.pf.enabled && input.pfApplicable !== false && pfWageFull > 0;
-  const pfWage = st.pf.capAtCeiling ? Math.min(pfWageFull, st.pf.wageCeiling) : pfWageFull;
-  if (pfApplicable) {
-    const emp = r((pfWage * st.pf.employeeRate) / 100);
-    const er = r((pfWage * st.pf.employerRate) / 100);
-    const note = `${st.pf.employeeRate}% of PF wage ₹${pfWage.toLocaleString('en-IN')}${st.pf.capAtCeiling && pfWageFull > st.pf.wageCeiling ? ' (capped)' : ''}`;
-    deductions.push({ key: 'pf', name: 'Employee PF', monthly: emp, annual: emp * 12, note });
-    employerContributions.push({ key: 'pf_employer', name: 'Employer PF', monthly: er, annual: er * 12, note: `${st.pf.employerRate}% of PF wage` });
+  let earnings: BreakupLine[];
+  let grossMonthly: number;
+  let pfCategory: PfCategory;
+  let employerPf = 0;
+  let pfWage = 0;
+  let categoryNote = '';
+
+  if (pfp.includedInCtc) {
+    // ---- Policy: employer PF inside the CTC --------------------------------
+    const res = resolvePf(monthlyCtc, basicShare, pfp, pfp.enabled && pfOptedIn);
+    // Employee opted out of PF (company PF on): same as the no-PF case.
+    pfCategory = res.category === 'none' && pfp.enabled && !pfOptedIn ? 'tds' : res.category;
+    employerPf = pfCategory === 'pf' || pfCategory === 'pf_capped' ? r(res.employerPfExact) : 0;
+    grossMonthly = monthlyCtc - employerPf;
+    earnings = splitGross(comps, grossMonthly);
+    const basic = earnings.filter((e) => comps.find((c) => c.key === e.key)?.pfEligible).reduce((s, e) => s + e.monthly, 0);
+
+    if (employerPf) {
+      pfWage = Math.min(basic, pfp.cap);
+      const emp = r((pfWage * pfp.employeeRate) / 100);
+      const capNote = pfCategory === 'pf_capped' ? ` (Basic capped at ${inrText(pfp.cap)})` : '';
+      deductions.push({ key: 'pf', name: 'Employee PF', monthly: emp, annual: emp * 12, note: `${pfp.employeeRate}% of ${inrText(pfWage)}${capNote}` });
+      employerContributions.push({
+        key: 'pf_employer',
+        name: 'Employer PF',
+        monthly: employerPf,
+        annual: employerPf * 12,
+        note: `${pfp.employerRate}% of ${inrText(pfWage)}${capNote} · included in CTC`,
+        inCtc: true,
+      });
+      categoryNote =
+        pfCategory === 'pf_capped'
+          ? `Basic ${inrText(basic)} is above ${inrText(pfp.cap)}: PF on ${inrText(pfp.cap)} only. Employer PF is part of the CTC.`
+          : `Basic ${inrText(basic)} is ${inrText(pfp.minBasic)} or more: PF on the actual Basic. Employer PF is part of the CTC.`;
+    } else if (pfCategory === 'tds') {
+      categoryNote = pfOptedIn
+        ? `Basic ${inrText(basic)} is below ${inrText(pfp.minBasic)}: no PF; ${noPfPercent}% TDS on Basic instead. Gross = full CTC.`
+        : `PF not opted: no PF; ${noPfPercent}% TDS on Basic instead. Gross = full CTC.`;
+    } else {
+      categoryNote = 'PF is switched off in the salary rules.';
+    }
+  } else {
+    // ---- Old method: components % of CTC, employer PF on top ---------------
+    grossMonthly = monthlyCtc;
+    earnings = splitGross(comps, grossMonthly);
+    const basic = earnings.filter((e) => comps.find((c) => c.key === e.key)?.pfEligible).reduce((s, e) => s + e.monthly, 0);
+    const pfApplicableOld = pfp.enabled && pfOptedIn && basic > 0;
+    pfCategory = pfApplicableOld ? (basic > pfp.cap ? 'pf_capped' : 'pf') : pfp.enabled && !pfOptedIn ? 'tds' : 'none';
+    if (pfApplicableOld) {
+      pfWage = Math.min(basic, pfp.cap);
+      const emp = r((pfWage * pfp.employeeRate) / 100);
+      const er = r((pfWage * pfp.employerRate) / 100);
+      const note = `${pfp.employeeRate}% of PF wage ${inrText(pfWage)}${basic > pfp.cap ? ' (capped)' : ''}`;
+      deductions.push({ key: 'pf', name: 'Employee PF', monthly: emp, annual: emp * 12, note });
+      employerContributions.push({ key: 'pf_employer', name: 'Employer PF', monthly: er, annual: er * 12, note: `${pfp.employerRate}% of PF wage` });
+    }
+    categoryNote = 'Old method: employer PF is paid on top of the CTC.';
+  }
+  const grossAnnual = grossMonthly * 12;
+  const basicMonthly = earnings.filter((e) => comps.find((c) => c.key === e.key)?.pfEligible).reduce((s, e) => s + e.monthly, 0);
+  const pfApplicable = deductions.some((d) => d.key === 'pf');
+
+  // TDS: manual monthly amount, otherwise the auto % when there is no PF
+  // (policy: % of Basic; old method: % of gross). Never together with PF.
+  const tdsBasis: 'basic' | 'gross' = pfp.includedInCtc ? 'basic' : 'gross';
+  const manualTds = Math.max(0, r(Number(input.tdsMonthly) || 0));
+  const tdsAuto = !manualTds && pfCategory === 'tds' && noPfPercent > 0;
+  const tdsBase = tdsBasis === 'basic' ? basicMonthly : grossMonthly;
+  const tds = manualTds || (tdsAuto ? r((tdsBase * noPfPercent) / 100) : 0);
+  if (tds) {
+    deductions.push({
+      key: 'tds',
+      name: tdsAuto ? 'TDS Deduction' : 'Income Tax / TDS',
+      monthly: tds,
+      annual: tds * 12,
+      note: tdsAuto ? `${noPfPercent}% of ${tdsBasis === 'basic' ? 'Basic' : 'gross'} ${inrText(tdsBase)}` : 'As applicable',
+    });
   }
 
-  // ESI: only when gross is within the limit (or forced)
+  // ESI: only when gross is within the limit (or forced); employer ESI is outside the CTC
   const esiAuto = grossMonthly <= st.esi.grossLimit;
   const esiApplicable = st.esi.enabled && (input.esiApplicable === undefined || input.esiApplicable === 'auto' ? esiAuto : !!input.esiApplicable);
   if (esiApplicable) {
@@ -280,22 +452,6 @@ export function calculateSalary(rules: PayrollRules, input: SalaryInput): Salary
     });
   }
 
-  // TDS: manual monthly amount, otherwise auto % when the employee did not
-  // opt for PF (client rule, default 2% of gross).
-  const manualTds = Math.max(0, r(Number(input.tdsMonthly) || 0));
-  const noPfPercent = Number(st.tds?.noPfPercent ?? 2);
-  const tdsAuto = !manualTds && input.pfApplicable === false && noPfPercent > 0;
-  const tds = manualTds || (tdsAuto ? r((grossMonthly * noPfPercent) / 100) : 0);
-  if (tds) {
-    deductions.push({
-      key: 'tds',
-      name: 'Income Tax / TDS',
-      monthly: tds,
-      annual: tds * 12,
-      note: tdsAuto ? `${noPfPercent}% of gross (PF not opted)` : 'As applicable',
-    });
-  }
-
   const insuranceAnnual = Math.max(0, r(Number(input.insuranceAnnual) || 0));
   if (insuranceAnnual) {
     const m = r(insuranceAnnual / 12);
@@ -309,18 +465,19 @@ export function calculateSalary(rules: PayrollRules, input: SalaryInput): Salary
 
   const totalDeductionsMonthly = deductions.reduce((s, d) => s + d.monthly, 0);
   const totalDeductionsAnnual = deductions.reduce((s, d) => s + d.annual, 0);
+  const inCtcMonthly = employerContributions.filter((c) => c.inCtc).reduce((s, c) => s + c.monthly, 0);
 
   return {
     annualCtc,
     monthlyCtc,
     earnings,
     grossMonthly,
-    grossAnnual: grossMonthly * 12,
+    grossAnnual,
     deductions,
     totalDeductionsMonthly,
     totalDeductionsAnnual,
     netMonthly: grossMonthly - totalDeductionsMonthly,
-    netAnnual: grossMonthly * 12 - totalDeductionsAnnual,
+    netAnnual: grossAnnual - totalDeductionsAnnual,
     employerContributions,
     pfWageMonthly: pfApplicable ? pfWage : 0,
     pfApplicable,
@@ -329,6 +486,13 @@ export function calculateSalary(rules: PayrollRules, input: SalaryInput): Salary
     rulesVersion: rules.version,
     tdsAuto,
     insuranceAnnual,
+    pfCategory,
+    employerPfInCtc: pfp.includedInCtc,
+    tdsBasis,
+    basicMonthly,
+    totalCtcMonthly: grossMonthly + inCtcMonthly,
+    totalCtcAnnual: (grossMonthly + inCtcMonthly) * 12,
+    categoryNote,
   };
 }
 
@@ -446,7 +610,7 @@ export function calculateMonthlyPay(
     const emp = r((pfWage * st.pf.employeeRate) / 100);
     const er = r((pfWage * st.pf.employerRate) / 100);
     if (emp) deductions.push({ key: 'pf', name: 'Provident Fund (PF)', reference: refLine('pf'), amount: emp });
-    if (er) employerContributions.push({ key: 'pf_employer', name: 'Employer Contribution to PF', amount: er });
+    if (er) employerContributions.push({ key: 'pf_employer', name: 'Employer Contribution to PF', amount: er, ...(b.employerPfInCtc ? { note: 'included in CTC' } : {}) });
   }
 
   // ESI (applicability decided when the structure was approved)
@@ -461,17 +625,22 @@ export function calculateMonthlyPay(
   const pt = professionalTax(st, structure.ptState ?? b.ptState, wageGross, opts.month);
   if (pt.amount) deductions.push({ key: 'pt', name: 'Professional Tax', reference: refLine('pt'), amount: pt.amount });
 
-  // TDS: manual monthly, or auto % of wages when PF was not opted
+  // TDS: manual monthly, or the auto % when the structure has no PF – on this
+  // month's Basic (policy) or wages (structures from the old method).
   const manualTds = Math.max(0, r(Number(structure.tdsMonthly) || 0));
   const noPfPercent = Number(st.tds?.noPfPercent ?? 2);
-  const tds = manualTds || (b.tdsAuto ? r((wageGross * noPfPercent) / 100) : 0);
+  const basicThisMonth = earnings
+    .filter((e) => comps.find((c) => c.key === e.key)?.pfEligible)
+    .reduce((s, e) => s + e.amount, 0);
+  const tdsBase = b.tdsBasis === 'basic' ? basicThisMonth : wageGross;
+  const tds = manualTds || (b.tdsAuto ? r((tdsBase * noPfPercent) / 100) : 0);
   if (tds) {
     deductions.push({
       key: 'tds',
       name: 'Income Tax / TDS',
       reference: refLine('tds'),
       amount: tds,
-      ...(!manualTds && b.tdsAuto ? { note: `${noPfPercent}% (PF not opted)` } : {}),
+      ...(!manualTds && b.tdsAuto ? { note: `${noPfPercent}% of ${b.tdsBasis === 'basic' ? 'Basic' : 'gross'} (no PF)` } : {}),
     });
   }
 

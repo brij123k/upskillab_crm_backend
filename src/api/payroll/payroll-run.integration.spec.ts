@@ -32,19 +32,18 @@ import {
   ExpenseClaimSchema,
 } from 'src/schema/hr/hr.schema';
 import {
-  DEFAULT_COMPONENTS,
-  DEFAULT_STATUTORY,
   PayrollRules,
   amountInWords,
   calculateMonthlyPay,
   calculateSalary,
 } from './payroll-calc';
 import { PayrollService } from './payroll.service';
+import { LEGACY_COMPONENTS, LEGACY_STATUTORY } from './payroll-test-legacy-rules';
 import { PayrollRunService } from './payroll-run.service';
 import { HrService } from '../hr/hr.service';
 import { User, UserSchema } from 'src/schema/user.schema';
 
-const RULES: PayrollRules = { version: 1, components: DEFAULT_COMPONENTS, statutory: DEFAULT_STATUTORY };
+const RULES: PayrollRules = { version: 1, components: LEGACY_COMPONENTS, statutory: LEGACY_STATUTORY };
 
 describe('payroll rules (pure)', () => {
   it('no PF opted → 2% TDS of gross automatically; manual TDS wins', () => {
@@ -145,6 +144,8 @@ describe('monthly payroll + HR (database)', () => {
       { userId: EMP2, reportingSeniorId: MANAGER },
       { userId: MANAGER },
     ]);
+    // This file checks the old method (employer PF outside CTC); the policy is in payroll-calc.spec.ts
+    await payroll.updateSettings({ components: LEGACY_COMPONENTS, statutory: LEGACY_STATUTORY } as any, ADMIN);
     // Structures from 1 Oct 2026
     await payroll.applyOnboardingCtc(String(EMP), { annualCtc: 600000, ptState: 'Maharashtra', effectiveFrom: '2026-10-01' } as any, ADMIN);
     await payroll.applyOnboardingCtc(String(EMP2), { annualCtc: 360000, pfApplicable: false, effectiveFrom: '2026-10-01' } as any, ADMIN);

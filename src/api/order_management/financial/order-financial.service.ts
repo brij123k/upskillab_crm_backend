@@ -917,8 +917,11 @@ export class OrderFinancialService {
     paidAt?: Date;
     installmentNo?: number;
     subscriptionPaymentRecordId?: any;
+    /** Defaults to cashfree (keeps the existing idempotency keys unchanged). */
+    gateway?: 'cashfree' | 'razorpay';
   }): Promise<PaymentApplicationResult> {
-    const key = `cashfree-subscription:${input.gatewayPaymentId}`;
+    const paymentSource = `${input.gateway || 'cashfree'}-subscription`;
+    const key = `${paymentSource}:${input.gatewayPaymentId}`;
     if (await this.processedModel.exists({ key })) {
       return { status: 'DUPLICATE', key, orderId: input.orderId };
     }
@@ -988,7 +991,7 @@ export class OrderFinancialService {
           await this.claimPaymentKey(
             key,
             {
-              source: 'cashfree-subscription',
+              source: paymentSource,
               orderId: order._id,
               targetType: 'subscription',
               targetEntryId: result.entryId,
@@ -1040,6 +1043,8 @@ export class OrderFinancialService {
       status?: string;
       firstInstallmentDate?: Date;
       lastInstallmentDate?: Date;
+      gateway?: 'Cashfree' | 'Razorpay';
+      authLink?: string;
     },
   ) {
     return this.withConcurrencyRetry(() =>
@@ -1074,19 +1079,73 @@ export class OrderFinancialService {
           link.cashfreeSubscriptionId || entry.cashfreeSubscriptionId;
         entry.subscriptionRef = link.subscriptionRef || entry.subscriptionRef;
         entry.status = link.status || entry.status;
-        entry.gateway = 'Cashfree';
+        entry.gateway = link.gateway || 'Cashfree';
+        if (link.authLink) entry.authLink = link.authLink;
+        if (link.firstInstallmentDate)
+          entry.firstInstallmentDate = link.firstInstallmentDate;
+        if (link.lastInstallmentDate)
+          entry.lastInstallmentDate = link.lastInstallmentDate;
         auditEntries.push({
           action: 'SUBSCRIPTION_LINKED',
           entryType: 'subscription',
           entryId: entry._id.toString(),
           before,
           after: {
+            gateway: entry.gateway,
             gatewaySubscriptionId: entry.gatewaySubscriptionId,
             cashfreeSubscriptionId: entry.cashfreeSubscriptionId,
           },
           source: 'SYSTEM',
           performedAt: new Date(),
         });
+        recalculateOrderFinancials(order);
+        await this.persist(order, guard, auditEntries, session);
+        return entry;
+      }),
+    );
+  }
+
+  /**
+   * Detaches a gateway subscription that was never authorised (no payments)
+   * from its plan entry, so the plan can be edited / removed and a new gateway
+   * subscription created. Refuses when the plan has any payment.
+   */
+  async unlinkSubscriptionEntry(orderId: string, entryId: string, reason: string, actorId?: string) {
+    return this.withConcurrencyRetry(() =>
+      this.runInTransaction(async (session) => {
+        const order = await this.loadOrder(orderId, session);
+        const guard = order.updatedAt;
+        const auditEntries = await this.ensureV2(order, session);
+        const entry: any = (order.subscriptions || []).find(
+          (s: any) => s._id?.toString() === String(entryId),
+        );
+        if (!entry) throw new BadRequestException('Subscription plan not found on the order');
+        if ((entry.paymentHistory || []).length || toMoney(entry.totalReceived) > 0) {
+          throw new BadRequestException(
+            'This subscription plan already has payments and cannot be unlinked',
+          );
+        }
+        const before = {
+          gateway: entry.gateway,
+          gatewaySubscriptionId: entry.gatewaySubscriptionId,
+          cashfreeSubscriptionId: entry.cashfreeSubscriptionId,
+        };
+        entry.gatewaySubscriptionId = undefined;
+        entry.cashfreeSubscriptionId = undefined;
+        entry.subscriptionRef = undefined;
+        entry.authLink = undefined;
+        entry.status = 'PENDING_AUTH';
+        auditEntries.push({
+          action: 'SUBSCRIPTION_UNLINKED',
+          entryType: 'subscription',
+          entryId: entry._id.toString(),
+          before,
+          after: null,
+          reason,
+          performedBy: actorId ? new Types.ObjectId(actorId) : undefined,
+          source: 'SYSTEM',
+          performedAt: new Date(),
+        } as any);
         recalculateOrderFinancials(order);
         await this.persist(order, guard, auditEntries, session);
         return entry;

@@ -82,18 +82,19 @@ export class UserLogic {
 
     // 2️⃣ Generate unique employeeId
     const employeeId = await this.generateUniqueEmployeeId();
-    const rowPassword = dto.password;
-    // 3️⃣ Hash password
-    dto.password = await bcrypt.hash(dto.password, 10);
 
-    // 4️⃣ Save user
+    // 3️⃣ Save user without a password: the account stays inactive and the CRM
+    // password (FirstName@<first 4 phone digits>) is set on joining day.
+    const { password: _ignored, ...rest } = dto as any;
     const user = this.userData.create({
-      ...dto,
+      ...rest,
+      email: String(dto.email).trim().toLowerCase(),
       employeeId,
       role: new Types.ObjectId(dto.role),
     });
 
-    await this.emailService.registerDetail(dto.email, rowPassword);
+    // No email on creation: login details are sent later with the joining
+    // credentials (HR → joining), not when the account is created.
 
     return user;
   }
@@ -111,7 +112,10 @@ export class UserLogic {
         throw new UnauthorizedException('User is blocked');
       }
 
-      const match = await bcrypt.compare(dto.password, user.password);
+      if (!user.password) {
+        throw new UnauthorizedException('Your account is not activated yet – HR will email your login details on joining day');
+      }
+      const match = await bcrypt.compare(String(dto.password || ''), user.password);
       if (!match) {
         throw new UnauthorizedException('Invalid credentials');
       }

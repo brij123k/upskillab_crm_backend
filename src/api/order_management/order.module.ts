@@ -1,3 +1,4 @@
+import { RazorpayModule } from './razorpay/razorpay.module';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { Order, OrderSchema } from 'src/schema/order_Management/order.schema';
@@ -76,6 +77,7 @@ import {
     UserActivityModule,
     NotificationModule,
     OrderFinancialModule,
+    RazorpayModule,
   ],
   controllers: [OrderController],
   providers: [

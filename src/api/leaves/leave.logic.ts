@@ -6,7 +6,9 @@ import { LeaveData } from './leave.data';
 import { LeavePolicyData } from './leave-policy.data';
 import { LeavePolicy } from 'src/schema/leave-policy.schema';
 import { LeaveRevokeStatus, LeaveStatus, LeaveType } from 'src/schema/leave.schema';
-import { isAdminUser } from 'src/common/utils/has-permission.util';
+import { hasPermission, isAdminUser } from 'src/common/utils/has-permission.util';
+import { PERMISSIONS } from 'src/common/constants/permissions.constant';
+import { LeaveScope } from './leave.data';
 import { User } from 'src/schema/user.schema';
 import { Profile } from 'src/schema/profile.schema';
 import { Role } from 'src/schema/role.schema';
@@ -261,6 +263,130 @@ export class LeaveLogic {
     return single ? [String(single)] : [];
   }
 
+  /* ------------------------- approvers & seniors ------------------------- */
+
+  private viewerId(viewer: any) {
+    return String(viewer?.userId || viewer?._id || '');
+  }
+
+  private isAdminViewer(viewer: any) {
+    return isAdminUser(viewer) || viewer?.isSuperAdmin === true;
+  }
+
+  /** "Approve team leaves" permission (leave:approve). */
+  private canApproveTeam(viewer: any) {
+    return hasPermission(viewer, PERMISSIONS.LEAVE.MODULE, PERMISSIONS.LEAVE.ACTIONS.APPROVE);
+  }
+
+  /** Active Admin-role users: every leave request goes to them for approval. */
+  private async adminUserIds(excludeId?: string): Promise<string[]> {
+    const roles = await this.roleModel
+      .find({ $or: [{ name: { $regex: '^admin$', $options: 'i' } }, { isSuperAdmin: true }] })
+      .select('_id')
+      .lean();
+    if (!roles.length) return [];
+    const users = await this.userModel
+      .find({ role: { $in: roles.map((r: any) => r._id) }, status: 'active', isBlocked: { $ne: true } })
+      .select('_id')
+      .lean();
+    return users.map((u: any) => String(u._id)).filter((id) => id !== String(excludeId || ''));
+  }
+
+  /** Everyone above the user in the reporting chain (senior, senior's senior, …). */
+  private async seniorIdsOf(userId: string): Promise<string[]> {
+    const out: string[] = [];
+    const seen = new Set<string>([String(userId)]);
+    let current = String(userId);
+    for (let i = 0; i < 25 && Types.ObjectId.isValid(current); i++) {
+      const p: any = await this.profileModel.findOne({ userId: new Types.ObjectId(current) }).select('reportingSeniorId').lean();
+      const senior = p?.reportingSeniorId ? String(p.reportingSeniorId) : '';
+      if (!senior || seen.has(senior)) break;
+      seen.add(senior);
+      out.push(senior);
+      current = senior;
+    }
+    return out;
+  }
+
+  /** Everyone below the user in the reporting chain (direct and indirect). */
+  private async subordinateIdsOf(userId: string): Promise<string[]> {
+    const out = new Set<string>();
+    let frontier = [new Types.ObjectId(userId)];
+    for (let i = 0; i < 25 && frontier.length; i++) {
+      const rows: any[] = await this.profileModel.find({ reportingSeniorId: { $in: frontier } }).select('userId').lean();
+      const next: Types.ObjectId[] = [];
+      for (const r of rows) {
+        const id = r?.userId ? String(r.userId) : '';
+        if (!id || id === String(userId) || out.has(id)) continue;
+        out.add(id);
+        next.push(new Types.ObjectId(id));
+      }
+      frontier = next;
+    }
+    return [...out];
+  }
+
+  /**
+   * What the viewer may do with a leave:
+   *  - see it: admins, every senior of the applicant, or the approver named on an old leave
+   *  - approve / reject it: admins, or a senior (or old named approver) with leave:approve
+   */
+  private async accessFor(viewer: any, leave: any) {
+    const vid = this.viewerId(viewer);
+    const applicant = String(leave?.userId?._id || leave?.userId || '');
+    const own = applicant === vid;
+    const admin = this.isAdminViewer(viewer);
+    const named = [leave?.reportToUserId, ...(leave?.reportToUserIds || [])].some((x: any) => String(x?._id || x || '') === vid);
+    const senior = !own && (await this.seniorIdsOf(applicant)).includes(vid);
+    const canView = admin || senior || named || own;
+    const canDecide = !own && (admin || ((senior || named) && this.canApproveTeam(viewer)));
+    return { own, admin, senior, canView, canDecide };
+  }
+
+  /** Scope of leaves a non-admin viewer sees: their whole team below them. */
+  private async scopeFor(viewer: any): Promise<{ scope: LeaveScope | null; team: Set<string> }> {
+    if (this.isAdminViewer(viewer)) return { scope: null, team: new Set() };
+    const vid = this.viewerId(viewer);
+    const team = await this.subordinateIdsOf(vid);
+    return { scope: { userIds: team, approverId: vid, excludeUserId: vid }, team: new Set(team) };
+  }
+
+  private withDecideFlag(viewer: any, leave: any, team: Set<string>) {
+    const obj = typeof leave?.toObject === 'function' ? leave.toObject() : leave;
+    const vid = this.viewerId(viewer);
+    const applicant = String(obj?.userId?._id || obj?.userId || '');
+    const named = [obj?.reportToUserId, ...(obj?.reportToUserIds || [])].some((x: any) => String(x?._id || x || '') === vid);
+    const canDecide =
+      applicant !== vid && (this.isAdminViewer(viewer) || ((team.has(applicant) || named) && this.canApproveTeam(viewer)));
+    return { ...obj, canDecide };
+  }
+
+  /** Tells the admins (approvers) and the applicant's seniors about a leave event. */
+  private async notifyLeaveWatchers(
+    applicantId: string,
+    leaveId: string,
+    adminIds: string[],
+    content: { title: string; message: string; kind: string },
+  ) {
+    const admins = adminIds.filter((id) => id && id !== applicantId);
+    const seniors = (await this.seniorIdsOf(applicantId)).filter((id) => !admins.includes(id));
+    const send = (userIds: string[], redirectUrl: string) =>
+      userIds.length
+        ? this.notificationEngine
+            .handleEvent({
+              event: NOTIFICATION_EVENT.LEAVE_REQUEST,
+              actorId: applicantId,
+              recipients: { userIds },
+              title: content.title,
+              message: content.message,
+              entity: { type: NOTIFICATION_ENTITY.LEAVE, id: leaveId },
+              metadata: { redirectUrl, leaveId, kind: content.kind },
+            })
+            .catch((e) => this.logger.warn(`Leave notification failed: ${e?.message || e}`))
+        : Promise.resolve();
+    await Promise.all([send(admins, `/admin/leave-requests/${leaveId}`), send(seniors, `/bd/leave-requests/${leaveId}`)]);
+  }
+
   private async getLeavesForPeriod(userId: string, start: Date, end: Date, options: { excludeId?: string; leaveType?: LeaveType } = {}) {
     return this.data.findByUserInRange(userId, start, end, {
       excludeId: options.excludeId,
@@ -347,33 +473,6 @@ export class LeaveLogic {
     }
 
     throw new BadRequestException('leaveType must be CL or EL');
-  }
-
-  private async notifyApprovalRequest(leave: any, context: { subject: string; userName: string; approverName: string; leaveFrom: Date; leaveTo: Date }) {
-    const reportToIds = Array.isArray(leave.reportToUserIds) && leave.reportToUserIds.length
-      ? leave.reportToUserIds
-      : [leave.reportToUserId].filter(Boolean);
-
-    if (!reportToIds.length) return;
-
-    await this.notificationEngine.handleEvent({
-      event: NOTIFICATION_EVENT.LEAVE_REQUEST,
-      actorId: leave.createdBy?._id?.toString?.() || leave.createdBy?.toString?.() || undefined,
-      recipients: {
-        userIds: reportToIds.map((id: any) => id?._id?.toString?.() || id?.toString?.()).filter(Boolean),
-      },
-      title: `Leave request from ${context.userName || 'employee'}`,
-      message: `${context.subject}: ${context.userName || 'Employee'} requested ${leave.leaveType || 'leave'} from ${context.leaveFrom.toLocaleDateString()}${context.leaveTo ? ` to ${context.leaveTo.toLocaleDateString()}` : ''}.`,
-      entity: {
-        type: NOTIFICATION_ENTITY.LEAVE,
-        id: leave._id.toString(),
-      },
-      metadata: {
-        redirectUrl: `/bd/leave-requests/${leave._id}`,
-        leaveId: leave._id.toString(),
-        kind: 'leave-request',
-      },
-    });
   }
 
   private async notifyLeaveDecision(leave: any) {
@@ -680,6 +779,9 @@ const user = await this.userModel.findById(currentUserId).select('name role').po
 if(!user){
   throw new NotFoundException('User not found');
 }  
+// No "report to" choice any more: the request goes straight to the Admin-role
+// users; the applicant's seniors can see it (and approve with leave:approve).
+const adminIds = await this.adminUserIds(currentUserId);
 const payload = {
 
     userId: new Types.ObjectId(
@@ -690,16 +792,9 @@ const payload = {
       currentUserId,
     ),
 
-    reportToUserId:
-      new Types.ObjectId(
-        dto.reportToUserId,
-      ),
+    ...(adminIds[0] ? { reportToUserId: new Types.ObjectId(adminIds[0]) } : {}),
 
-    reportToUserIds:
-      (dto.reportToUserIds || []).map(
-        (id) =>
-          new Types.ObjectId(id),
-      ),
+    reportToUserIds: adminIds.map((id) => new Types.ObjectId(id)),
 
     subject: dto.subject,
 
@@ -718,12 +813,10 @@ const payload = {
 
   const leave =
     await this.data.create(payload);
-await this.notifyApprovalRequest(leave, {
-    subject: dto.subject,
-    userName: user.name || 'Employee',
-    approverName:"Approver",
-    leaveFrom,
-    leaveTo,
+await this.notifyLeaveWatchers(currentUserId, String(leave._id), adminIds, {
+    title: `Leave request from ${user.name || 'employee'}`,
+    message: `${dto.subject}: ${user.name || 'Employee'} requested ${dto.leaveType || 'leave'} from ${leaveFrom.toLocaleDateString('en-IN')}${dto.leaveTo ? ` to ${leaveTo.toLocaleDateString('en-IN')}` : ''}.`,
+    kind: 'leave-request',
   });
   return {
 
@@ -868,143 +961,92 @@ await this.notifyApprovalRequest(leave, {
   //   return { success: true, data: updated };
   // }
 
+  /**
+   * Approve / reject a leave. Admins can decide any leave; a senior of the
+   * applicant can decide it when they have leave:approve. A decision can be
+   * changed later (approved ↔ rejected) – the leave balance and attendance
+   * follow the new decision.
+   */
   async decideLeave(
   leaveId: string,
-  approverId: string,
+  viewer: any,
   dto: LeaveDecisionDto,
 ) {
-  const leave =
-    await this.data.findByApproverAndId(
-      approverId,
-      leaveId,
-    );
-console.log(leave)
+  const approverId = this.viewerId(viewer);
+  const leave: any = Types.ObjectId.isValid(leaveId) ? await this.data.findById(leaveId) : null;
   if (!leave) {
-    throw new NotFoundException(
-      'Leave request not found.',
-    );
+    throw new NotFoundException('Leave request not found.');
+  }
+  const access = await this.accessFor(viewer, leave);
+  if (!access.canView) {
+    throw new NotFoundException('Leave request not found.');
+  }
+  if (access.own) {
+    throw new BadRequestException('You cannot approve your own leave.');
+  }
+  if (!access.canDecide) {
+    throw new ForbiddenException('You can see this leave, but you do not have permission to approve or reject it.');
+  }
+  if (![LeaveStatus.APPROVED, LeaveStatus.REJECTED].includes(dto.status as LeaveStatus)) {
+    throw new BadRequestException('status must be approved or rejected');
+  }
+  if (leave.status === LeaveStatus.CANCELLED) {
+    throw new BadRequestException('This leave was cancelled.');
+  }
+  if (leave.status === dto.status) {
+    throw new BadRequestException(`Leave is already ${dto.status}.`);
+  }
+  if (dto.status === LeaveStatus.REJECTED && !dto.reason?.trim()) {
+    throw new BadRequestException('Reason is required.');
   }
 
-  /**
-   * Prevent self approval
-   */
+  const applicantId = String(leave.userId?._id || leave.userId);
+  const leaveFrom = new Date(leave.leaveFrom);
+  const leaveTo = new Date(leave.leaveTo || leave.leaveFrom);
+  const totalDays = Math.floor((leaveTo.getTime() - leaveFrom.getTime()) / (1000 * 60 * 60 * 24)) + 1;
 
-  if (
-    leave.userId.toString() === approverId
-  ) {
-    throw new BadRequestException(
-      'You cannot approve your own leave.'
-    );
+  if (dto.status === LeaveStatus.APPROVED) {
+    if (leave.status === LeaveStatus.REJECTED) {
+      // Re-approving a rejected leave: its days must still be free.
+      const overlap = await this.data.findByUserInRange(applicantId, leaveFrom, leaveTo, {
+        excludeId: String(leave._id),
+        statuses: [LeaveStatus.PENDING, LeaveStatus.APPROVED],
+      });
+      if (overlap.length) {
+        throw new BadRequestException('Another leave already covers these dates, so this one cannot be approved.');
+      }
+    }
+    await this.leaveBalanceService.deductLeave(applicantId, leave.leaveType, totalDays);
+  } else if (leave.status === LeaveStatus.APPROVED) {
+    // Rejecting an approved leave: give the days back (revoked days were already returned).
+    const openRevokes = (leave.revocations || []).filter((r: any) => r.status === LeaveRevokeStatus.PENDING);
+    if (openRevokes.length) {
+      throw new BadRequestException('Decide the pending revoke request of this leave first.');
+    }
+    const revoked = (leave.revocations || []).filter((r: any) => r.status === LeaveRevokeStatus.APPROVED).length;
+    const back = Math.max(0, totalDays - revoked);
+    if (back) await this.leaveBalanceService.restoreLeave(applicantId, leave.leaveType, back);
   }
 
-  /**
-   * Already decided
-   */
+  const updated = await this.data.update(leaveId, {
+    status: dto.status,
+    approvalReason: dto.reason?.trim() || null,
+    approvedBy: new Types.ObjectId(approverId),
+    approvedAt: new Date(),
+  });
 
-  if (
-    leave.status !== LeaveStatus.PENDING
-  ) {
-    throw new BadRequestException(
-      'Leave already processed.'
-    );
-  }
-
-  /**
-   * Reject Reason
-   */
-
-  if (
-    dto.status === LeaveStatus.REJECTED &&
-    !dto.reason
-  ) {
-    throw new BadRequestException(
-      'Reason is required.'
-    );
-  }
-
-  /**
-   * Leave Days
-   */
-
-  const leaveFrom = new Date(
-    leave.leaveFrom,
-  );
-
-  const leaveTo = new Date(
-    leave.leaveTo || leave.leaveFrom,
-  );
-
-  const totalDays =
-    Math.floor(
-      (leaveTo.getTime() -
-        leaveFrom.getTime()) /
-        (1000 * 60 * 60 * 24),
-    ) + 1;
-
-  /**
-   * Deduct Leave
-   */
-
-  if (
-    dto.status === LeaveStatus.APPROVED
-  ) {
-
-    await this.leaveBalanceService.deductLeave(
-      leave.userId._id.toString(),
-      leave.leaveType,
-      totalDays,
-    );
-  }
-
-  /**
-   * Update Leave
-   */
-
-  const updated =
-    await this.data.update(
-      leaveId,
-      {
-
-        status: dto.status,
-
-        approvalReason:
-          dto.reason || null,
-
-        approvedBy:
-          new Types.ObjectId(
-            approverId,
-          ),
-
-        approvedAt: new Date(),
-
-      },
-    );
-
-  /**
-   * Notification
-   */
-
-  await this.notifyLeaveDecision(
-    updated,
-  );
+  await this.notifyLeaveDecision(updated);
 
   // Approved → leave days become leave; rejected → they follow the work done.
-  await this.refreshAttendance(
-    leave.userId._id.toString(),
-    leaveFrom,
-    leaveTo,
-  );
+  await this.refreshAttendance(applicantId, leaveFrom, leaveTo);
 
+  const changed = leave.status !== LeaveStatus.PENDING;
   return {
-
     success: true,
-
     message:
-      dto.status ===
-      LeaveStatus.APPROVED
-        ? 'Leave approved successfully.'
-        : 'Leave rejected successfully.',
-
+      dto.status === LeaveStatus.APPROVED
+        ? changed ? 'Decision changed: leave approved.' : 'Leave approved successfully.'
+        : changed ? 'Decision changed: leave rejected.' : 'Leave rejected successfully.',
     data: updated,
   };
 }
@@ -1190,22 +1232,11 @@ async requestRevoke(
     },
   });
 
-  const approverIds = (leave.reportToUserIds?.length ? leave.reportToUserIds : [leave.reportToUserId])
-    .map((id: any) => id?._id?.toString?.() || id?.toString?.())
-    .filter(Boolean);
-  if (approverIds.length) {
-    await this.notificationEngine
-      .handleEvent({
-        event: NOTIFICATION_EVENT.LEAVE_REQUEST,
-        actorId: userId,
-        recipients: { userIds: approverIds },
-        title: `Revoke leave request from ${leave.userId?.name || 'employee'}`,
-        message: `${leave.userId?.name || 'Employee'} came to work on ${day.toLocaleDateString('en-IN')} (${leave.leaveType} leave) and asks to revoke that day: ${dto.reason.trim()}`,
-        entity: { type: NOTIFICATION_ENTITY.LEAVE, id: leaveId },
-        metadata: { redirectUrl: `/bd/leave-requests/${leaveId}`, leaveId, kind: 'leave-revoke' },
-      })
-      .catch(() => undefined);
-  }
+  await this.notifyLeaveWatchers(userId, leaveId, await this.adminUserIds(userId), {
+    title: `Revoke leave request from ${leave.userId?.name || 'employee'}`,
+    message: `${leave.userId?.name || 'Employee'} came to work on ${day.toLocaleDateString('en-IN')} (${leave.leaveType} leave) and asks to revoke that day: ${dto.reason.trim()}`,
+    kind: 'leave-revoke',
+  });
 
   return {
     success: true,
@@ -1221,13 +1252,17 @@ async decideRevoke(
   approver: any,
   dto: { status: 'approved' | 'rejected'; reason?: string },
 ) {
-  const approverId = String(approver?.userId || approver?._id || '');
-  let leave: any = await this.data.findByApproverAndId(approverId, leaveId);
-  if (!leave && isAdminUser(approver)) {
-    leave = await this.data.findById(leaveId);
-  }
+  const approverId = this.viewerId(approver);
+  const leave: any = Types.ObjectId.isValid(leaveId) ? await this.data.findById(leaveId) : null;
   if (!leave) {
     throw new NotFoundException('Leave request not found.');
+  }
+  const access = await this.accessFor(approver, leave);
+  if (!access.canView) {
+    throw new NotFoundException('Leave request not found.');
+  }
+  if (!access.own && !access.canDecide) {
+    throw new ForbiddenException('You do not have permission to decide this revoke request.');
   }
   const leaveUserId = leave.userId?._id?.toString?.() || leave.userId?.toString?.();
   if (leaveUserId === approverId) {
@@ -1282,10 +1317,11 @@ async decideRevoke(
   };
 }
 
-/** Pending revoke requests the user can decide (approver; admin sees all). */
+/** Revoke requests the user can decide: admins see all, seniors with leave:approve their team's. */
 async getRevokeRequests(approver: any, query: any = {}) {
-  const approverId = String(approver?.userId || approver?._id || '');
-  return this.data.findWithRevocations(isAdminUser(approver) ? null : approverId, query?.status || 'pending');
+  if (!this.isAdminViewer(approver) && !this.canApproveTeam(approver)) return [];
+  const { scope } = await this.scopeFor(approver);
+  return this.data.findWithRevocations(scope, query?.status || 'pending');
 }
 
 async getMyLeaves(
@@ -1298,26 +1334,48 @@ async getMyLeaves(
   );
 }
 
+/**
+ * Leave requests the viewer can see: admins see every request; everyone else
+ * sees the requests of all employees below them in the reporting chain (any
+ * status), plus old requests that named them. Each item says whether the
+ * viewer can approve / reject it.
+ */
 async getLeaveRequests(
-  approverId: string,
+  viewer: any,
   query: any,
 ) {
-  return this.data.findAllByApprover(
-    approverId,
-    query,
-  );
+  const { scope, team } = await this.scopeFor(viewer);
+  const result: any = await this.data.findAllScoped(scope, query);
+  return {
+    ...result,
+    data: (result.data || []).map((leave: any) => this.withDecideFlag(viewer, leave, team)),
+    access: {
+      isAdmin: this.isAdminViewer(viewer),
+      canApprove: this.isAdminViewer(viewer) || this.canApproveTeam(viewer),
+      teamSize: team.size,
+    },
+  };
 }
+
+/** Whether the viewer has anyone's leave requests to see (sidebar link). */
+async getLeaveRequestAccess(viewer: any) {
+  const admin = this.isAdminViewer(viewer);
+  const teamSize = admin ? 0 : (await this.subordinateIdsOf(this.viewerId(viewer))).length;
+  return {
+    canView: admin || teamSize > 0 || this.canApproveTeam(viewer),
+    canApprove: admin || this.canApproveTeam(viewer),
+    isAdmin: admin,
+    teamSize,
+  };
+}
+
 async getLeaveRequestById(
-  approverId: string,
+  viewer: any,
   leaveId: string,
 ) {
-  const leave =
-    await this.data.findByApproverAndId(
-      approverId,
-      leaveId,
-    );
-
-  if (!leave) {
+  const leave: any = Types.ObjectId.isValid(leaveId) ? await this.data.findById(leaveId) : null;
+  const access = leave ? await this.accessFor(viewer, leave) : null;
+  if (!leave || !access?.canView || access.own) {
     throw new NotFoundException(
       'Leave request not found.',
     );
@@ -1325,7 +1383,7 @@ async getLeaveRequestById(
 
   return {
     success: true,
-    data: leave,
+    data: { ...leave.toObject(), canDecide: access.canDecide },
   };
 }
 }

@@ -6,6 +6,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { hasPermission, isAdminUser } from 'src/common/utils/has-permission.util';
+import { PERMISSIONS } from 'src/common/constants/permissions.constant';
+import { RazorpaySubscriptionService } from './razorpay/razorpay-subscription.service';
 import { OrderInvoiceService } from './invoice/order-invoice.service';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -81,6 +83,7 @@ export class OrderService {
     private readonly financialService: OrderFinancialService,
     private readonly invoiceService: OrderInvoiceService,
     private readonly leadHistoryLogic: LeadHistoryLogic,
+    private readonly razorpay: RazorpaySubscriptionService,
   ) { }
 
   private resolveLevel(level: any): number | null {
@@ -700,7 +703,7 @@ export class OrderService {
         .populate('loanDetails.loanPartner', 'name type submissionCharge')
         .populate('loanDetails.loanId')
         .populate('loans.loanPartner', 'name type submissionCharge')
-        .sort({ createdAt: -1 })
+        .sort({ orderDate: -1 })
         .skip(skip)
         .limit(Number(limit)),
 
@@ -744,7 +747,8 @@ export class OrderService {
     // admission then goes through manager + admin approval again).
     const convertingApproved =
       existing.orderType === OrderType.REGISTRATION && dto?.orderType === OrderType.ADMISSION;
-    if (existing.Approved && !convertingApproved) throw new BadRequestException('Cannot update approved order');
+    // Approved order: only the student's details, by an admin / approver / update_approved.
+    if (existing.Approved && !convertingApproved) return this.updateApprovedDetails(existing, dto, actor);
     await this.userActivityLogic.log({
       userId: actor?.userId,
       action: 'Order Updated',
@@ -988,10 +992,44 @@ export class OrderService {
 
   /** PATCH /order/:id/financials – add/update payment entries and credits. */
   async updateFinancials(id: string, dto: any, user: any) {
-    const before = await this.orderModel.findById(id).select('paymentSummary Approved').lean();
+    const before: any = await this.orderModel.findById(id).select('paymentSummary Approved subscriptions').lean();
     if (!before) throw new NotFoundException('Order not found');
-    await this.financialService.updateFinancials(id, dto, user);
-    const order = await this.findById(id);
+
+    // Approved order whose gateway-linked subscription plan is changed or
+    // removed: possible only while the student has not authorised the Razorpay
+    // mandate (it is cancelled and re-created with the new plan). Authorised /
+    // paid / Cashfree plans stay locked.
+    let released: string[] = [];
+    if (before.Approved && Array.isArray(dto?.subscriptions)) {
+      const touched = this.linkedPlansTouched(before.subscriptions || [], dto.subscriptions);
+      if (touched.length) {
+        const result = await this.razorpay.releaseUnauthorized(id, touched, user?.userId);
+        if (result.locked.length) {
+          throw new BadRequestException(
+            `This subscription plan cannot be changed: ${result.locked.map((l) => l.reason).join('; ')}. ` +
+              'Only plans whose autopay link has not been used yet can be changed.',
+          );
+        }
+        released = result.released;
+      }
+    }
+
+    try {
+      await this.financialService.updateFinancials(id, dto, user);
+    } catch (error) {
+      // Put autopay back for the unchanged plan(s).
+      if (released.length) await this.razorpay.createForOrder(id).catch(() => undefined);
+      throw error;
+    }
+
+    // New or changed plans of an approved order get their Razorpay autopay now.
+    let razorpayResult: any;
+    if (before.Approved) {
+      razorpayResult = await this.razorpay
+        .createForOrder(id)
+        .catch((e: any) => ({ ok: false, results: [], message: e?.message }));
+    }
+    const order: any = await this.findById(id);
     await this.userActivityLogic.log({
       userId: user?.userId,
       action: 'Order Payments Updated',
@@ -1001,9 +1039,147 @@ export class OrderService {
         approved: before.Approved,
         before: before.paymentSummary,
         after: order?.paymentSummary,
+        ...(released.length ? { razorpayReplaced: released } : {}),
       },
     });
-    return order;
+    const created = (razorpayResult?.results || []).filter((r: any) => r.status !== 'exists');
+    if (!created.length && !(razorpayResult && razorpayResult.ok === false)) return order;
+    const plain = order?.toObject ? order.toObject() : order;
+    return { ...plain, razorpayResult };
+  }
+
+  /** Ids of gateway-linked plan entries whose plan fields change or which are removed. */
+  private linkedPlansTouched(existing: any[], input: any[]): string[] {
+    const sameDay = (a: any, b: any) =>
+      (!a && !b) || (!!a && !!b && new Date(a).toDateString() === new Date(b).toDateString());
+    const touched: string[] = [];
+    for (const entry of existing) {
+      const linked = !!entry.gatewaySubscriptionId || !!entry.cashfreeSubscriptionId;
+      if (!linked) continue;
+      const id = String(entry._id);
+      const next = input.find((e: any) => e?._id && String(e._id) === id);
+      if (!next) {
+        touched.push(id);
+        continue;
+      }
+      const changed =
+        (next.installmentAmount !== undefined &&
+          Math.abs(Number(next.installmentAmount) - Number(entry.installmentAmount)) > 0.001) ||
+        (next.numberOfInstallments !== undefined &&
+          Number(next.numberOfInstallments) !== Number(entry.numberOfInstallments)) ||
+        (next.firstInstallmentDate !== undefined &&
+          !sameDay(next.firstInstallmentDate, entry.firstInstallmentDate)) ||
+        (next.lastInstallmentDate !== undefined &&
+          entry.lastInstallmentDate &&
+          !sameDay(next.lastInstallmentDate, entry.lastInstallmentDate));
+      if (changed) touched.push(id);
+    }
+    return touched;
+  }
+
+  /** Student details that may still be edited after the admin approval. */
+  private static readonly APPROVED_EDITABLE = [
+    'studentName',
+    'fatherName',
+    'dob',
+    'education',
+    'address',
+    'city',
+    'state',
+    'mobile',
+    'email',
+    'remarks',
+  ];
+
+  canEditApprovedOrder(user: any) {
+    return (
+      isAdminUser(user) ||
+      !!user?.isSuperAdmin ||
+      hasPermission(user, PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.APPROVE) ||
+      hasPermission(user, PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.UPDATE_APPROVED)
+    );
+  }
+
+  /**
+   * Restricted edit of an approved order. Fee, course, dates, creator and the
+   * payment structure stay locked here (payments: PATCH /order/:id/financials).
+   * Email is locked once the student was sent to the Upskillab LMS (it is the
+   * LMS login and cannot be changed from the CRM).
+   */
+  private async updateApprovedDetails(existing: any, dto: any, actor: any) {
+    if (!this.canEditApprovedOrder(actor)) {
+      throw new ForbiddenException(
+        'Editing an approved order needs the admin role or the "Edit approved orders" permission',
+      );
+    }
+    // Non-admins: only their own orders or their team's.
+    if (!isAdminUser(actor) && !actor?.isSuperAdmin) {
+      const allowed = await this.getUserAndSubordinateIds(String(actor?.userId));
+      if (!allowed.includes(String(existing.counsellorId))) {
+        throw new ForbiddenException('You do not have access to this order');
+      }
+    }
+    const editable = OrderService.APPROVED_EDITABLE;
+    const same = (a: any, b: any) => {
+      if (a instanceof Date || b instanceof Date) {
+        return !!a && !!b && new Date(a).getTime() === new Date(b).getTime();
+      }
+      return String(a ?? '').trim() === String(b ?? '').trim();
+    };
+
+    const set: Record<string, any> = {};
+    const locked: string[] = [];
+    for (const [key, value] of Object.entries(dto || {})) {
+      if (value === undefined) continue;
+      if (editable.includes(key)) {
+        if (!same(existing[key], value)) set[key] = typeof value === 'string' ? value.trim() : value;
+        continue;
+      }
+      const isScalar = value === null || ['string', 'number', 'boolean'].includes(typeof value);
+      if (isScalar && same(existing[key], value)) continue; // unchanged
+      locked.push(key);
+    }
+
+    if (set.email !== undefined) {
+      set.email = String(set.email).trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(set.email)) {
+        throw new BadRequestException('Enter a valid email address');
+      }
+      if (set.email === String(existing.email || '').toLowerCase()) {
+        delete set.email;
+      } else if (existing.lms?.status === 'sent') {
+        locked.push('email (the student already has an Upskillab LMS login with the old email)');
+        delete set.email;
+      } else if (await this.orderModel.exists({ email: set.email, _id: { $ne: existing._id } })) {
+        throw new BadRequestException('Another order already uses this email');
+      }
+    }
+    if (set.mobile !== undefined && String(set.mobile).replace(/\D/g, '').length < 10) {
+      throw new BadRequestException('Enter a valid mobile number');
+    }
+    if (set.studentName !== undefined && !String(set.studentName).trim()) {
+      throw new BadRequestException('Student name is required');
+    }
+
+    if (locked.length) {
+      throw new BadRequestException(
+        `These fields cannot be changed on an approved order: ${locked.join(', ')}. ` +
+          'Payment changes go through Payments & Credits.',
+      );
+    }
+    if (!Object.keys(set).length) return this.findById(String(existing._id));
+
+    const before: Record<string, any> = {};
+    for (const key of Object.keys(set)) before[key] = existing[key];
+    await this.orderModel.updateOne({ _id: existing._id }, { $set: set });
+    await this.razorpay.syncContact(String(existing._id), set);
+    await this.userActivityLogic.log({
+      userId: actor?.userId,
+      action: 'Approved Order Updated',
+      referenceType: 'ORDER',
+      meta: { message: 'Student details updated after approval', orderId: String(existing._id), before, after: set },
+    });
+    return this.findById(String(existing._id));
   }
 
   async markCreditPaid(id: string, creditId: string, dto: any, user: any) {

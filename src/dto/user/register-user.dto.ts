@@ -23,9 +23,10 @@ export class RegisterUserDto {
   })
   number: string;
 
-  @ApiProperty()
+  /** Ignored: the CRM password is set on joining day. */
+  @ApiProperty({ required: false })
+  @IsOptional()
   @IsString()
-  
   @IsStrongPassword(
     {
       minLength: 8,

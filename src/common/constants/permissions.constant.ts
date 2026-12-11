@@ -117,6 +117,10 @@ export const PERMISSIONS = {
       REVERT_PAYMENT:'revert_payment',
       // Pending-credit report and notification history
       PENDING_CREDITS:'read_pending_credits',
+      // All orders access: every order's subscriptions & payment history (Subscriptions page)
+      READ_ALL:'read_all',
+      // Edit an approved order (restricted fields; gateway-linked data stays locked)
+      UPDATE_APPROVED:'update_approved',
     }
   },
   LOANPARTNER:{

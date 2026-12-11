@@ -1,5 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import * as nodemailer from 'nodemailer';
+import { UPSKILLAB_LOGO_PNG } from '../assets/upskillab-logo';
+
+/** Content-ID of the inline logo in the branded CRM emails. */
+const BRAND_LOGO_CID = 'upskillab-logo@crm';
 
 @Injectable()
 export class EmailService {
@@ -25,7 +29,7 @@ export class EmailService {
     options: {
       from?: string;
       replyTo?: string;
-      attachments?: { filename: string; content: Buffer; contentType?: string }[];
+      attachments?: { filename: string; content: Buffer; contentType?: string; cid?: string }[];
     } = {},
   ): Promise<boolean> {
     try {
@@ -46,36 +50,159 @@ export class EmailService {
     }
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Branded CRM layout (OTP / registration / dashboard activation)      */
+  /* ------------------------------------------------------------------ */
+
+  /** Logo sent as an inline (CID) attachment: shows in Gmail / Outlook, unlike data: URLs. */
+  private logoAttachment() {
+    return [{ filename: 'upskillab-logo.png', content: UPSKILLAB_LOGO_PNG, contentType: 'image/png', cid: BRAND_LOGO_CID }];
+  }
+
+  private crmUrl() {
+    return (process.env.CRM_FRONTEND_URL || 'https://crm.upskillab.in').replace(/\/+$/, '');
+  }
+
+  /**
+   * Orange header band, white card, Upskillab logo at the bottom.
+   * Table based with inline styles so it renders the same in every mail client.
+   */
+  private brandLayout(opts: { preheader: string; title: string; subtitle?: string; body: string }) {
+    const year = new Date().getFullYear();
+    return `
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${this.esc(opts.title)}</title></head>
+<body style="margin:0;padding:0;background:#f4f5f7;-webkit-text-size-adjust:100%">
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent">${this.esc(opts.preheader)}</div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f4f5f7">
+    <tr><td align="center" style="padding:32px 12px">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;font-family:'Segoe UI',Arial,Helvetica,sans-serif;color:#1e293b">
+        <tr><td style="background:#f86306;background-image:linear-gradient(135deg,#f86306 0%,#ff8a3d 100%);border-radius:16px 16px 0 0;padding:28px 32px">
+          <p style="margin:0 0 6px;font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#ffe3cf;font-weight:600">Upskillab CRM</p>
+          <h1 style="margin:0;font-size:24px;line-height:1.3;color:#ffffff;font-weight:700">${opts.title}</h1>
+          ${opts.subtitle ? `<p style="margin:8px 0 0;font-size:14px;color:#fff1e6">${opts.subtitle}</p>` : ''}
+        </td></tr>
+        <tr><td style="background:#ffffff;padding:32px;border-left:1px solid #eceef2;border-right:1px solid #eceef2;font-size:15px;line-height:1.65">
+          ${opts.body}
+        </td></tr>
+        <tr><td align="center" style="background:#fff7f1;border:1px solid #eceef2;border-top:3px solid #f86306;border-radius:0 0 16px 16px;padding:24px 32px">
+          <img src="cid:${BRAND_LOGO_CID}" width="56" height="56" alt="Upskillab" style="display:block;border:0;outline:none;width:56px;height:56px;margin:0 auto 8px">
+          <p style="margin:0;font-size:16px;font-weight:700;color:#f86306;letter-spacing:.5px">Upskillab</p>
+          <p style="margin:4px 0 0;font-size:12px;color:#94a3b8">Learn. Upskill. Grow.</p>
+        </td></tr>
+        <tr><td align="center" style="padding:16px 12px 0;font-size:11px;color:#94a3b8;line-height:1.5">
+          This is an automated message from the Upskillab CRM. Please do not reply.<br>&copy; ${year} Upskillab. All rights reserved.
+        </td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>`;
+  }
+
+  private brandButton(link: string, label: string) {
+    return `
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:26px 0 8px">
+        <tr><td style="border-radius:10px;background:#f86306">
+          <a href="${link}" target="_blank" style="display:inline-block;padding:13px 28px;font-size:15px;font-weight:700;color:#ffffff;text-decoration:none;border-radius:10px">${label}</a>
+        </td></tr>
+      </table>`;
+  }
+
+  /** Label / value rows in a soft orange box. */
+  private brandDetails(rows: [string, string, boolean?][]) {
+    const tr = rows
+      .map(
+        ([k, v, mono], i) => `
+        <tr>
+          <td style="padding:12px 16px;font-size:13px;color:#64748b;width:40%;${i ? 'border-top:1px solid #fde2cf;' : ''}">${k}</td>
+          <td style="padding:12px 16px;font-size:15px;font-weight:700;color:#0f172a;word-break:break-all;${i ? 'border-top:1px solid #fde2cf;' : ''}${mono ? "font-family:Consolas,'Courier New',monospace;letter-spacing:.5px;" : ''}">${v}</td>
+        </tr>`,
+      )
+      .join('');
+    return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#fff7f1;border:1px solid #fde2cf;border-radius:12px;margin:18px 0">${tr}</table>`;
+  }
+
   // 🔥 PREMADE OTP EMAIL
   async sendOtpEmail(email: string, otp: string) {
-    const html = `
-      <h2>CRM OTP Verification</h2>
-      <p>Your OTP is:</p>
-      <h1>${otp}</h1>
-      <p>This OTP is valid for 5 minutes.</p>
-    `;
+    const digits = String(otp ?? '')
+      .split('')
+      .map(
+        (d) =>
+          `<td style="padding:0 4px"><div style="width:44px;height:54px;line-height:54px;text-align:center;background:#fff7f1;border:2px solid #f86306;border-radius:10px;font-size:26px;font-weight:800;color:#f86306;font-family:Consolas,'Courier New',monospace">${this.esc(d)}</div></td>`,
+      )
+      .join('');
+    const html = this.brandLayout({
+      preheader: `Your Upskillab CRM verification code is ${otp}. It expires in 5 minutes.`,
+      title: 'Verify it’s you',
+      subtitle: 'Use this one-time code to continue',
+      body: `
+        <p style="margin:0 0 6px">Hello,</p>
+        <p style="margin:0">We received a request that needs verification on your Upskillab CRM account. Enter the code below to continue.</p>
+        <table role="presentation" align="center" cellpadding="0" cellspacing="0" border="0" style="margin:28px auto 10px"><tr>${digits}</tr></table>
+        <p style="margin:0 0 24px;text-align:center;font-size:13px;color:#64748b">This code is valid for <b style="color:#0f172a">5 minutes</b>.</p>
+        <div style="background:#f8fafc;border-left:4px solid #f86306;border-radius:8px;padding:12px 16px;font-size:13px;color:#475569">
+          🔒 Never share this code with anyone — Upskillab will never ask for it. If you didn’t request it, you can safely ignore this email.
+        </div>`,
+    });
 
-    return this.sendMail(email, 'OTP Verification', html);
+    return this.sendMail(email, `${otp} is your Upskillab CRM verification code`, html, {
+      attachments: this.logoAttachment(),
+    });
   }
 
-  async registerDetail(email:string,password:string){
-    const html = `
-    <h2>Complayee Employee Registration</h2>
-    <h3>Email : </h3><p>${email}</p>
-    <h3>Password : </h3><p>${password}</p>
-    please wait for approvel
-    `
-    return this.sendMail(email, 'User Registered', html);
+  async registerDetail(email: string, password: string) {
+    const html = this.brandLayout({
+      preheader: 'Your Upskillab CRM account has been created and is waiting for approval.',
+      title: 'Welcome to Upskillab CRM',
+      subtitle: 'Your employee account has been created',
+      body: `
+        <p style="margin:0 0 6px">Hello,</p>
+        <p style="margin:0">Your employee registration on the <b>Upskillab CRM</b> is complete. Here are your login details — please keep them safe.</p>
+        ${this.brandDetails([
+          ['Login email', this.esc(email)],
+          ['Password', this.esc(password), true],
+        ])}
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#fffbeb;border:1px solid #fde68a;border-radius:12px">
+          <tr><td style="padding:14px 16px;font-size:14px;color:#92400e">
+            ⏳ <b>Awaiting approval</b><br>
+            <span style="color:#a16207">Your account will be activated once an admin approves it. We’ll email you as soon as your dashboard is ready.</span>
+          </td></tr>
+        </table>
+        <p style="margin:20px 0 0;font-size:13px;color:#64748b">For your security, change your password after your first login and never share it with anyone.</p>`,
+    });
+    return this.sendMail(email, 'Your Upskillab CRM account is created – awaiting approval', html, {
+      attachments: this.logoAttachment(),
+    });
   }
 
-  async dashboardUpdate(email:string, employeeId:number){
-    const html = `
-    <h2>CRM Update</h2>
-    <p>Your CRM Dashboard Now activated now u can visit you dashboard</p>
-    <p>Here is your employee Id : ${employeeId}</p>
-    `
+  async dashboardUpdate(email: string, employeeId: number) {
+    const url = this.crmUrl();
+    const html = this.brandLayout({
+      preheader: 'Your Upskillab CRM dashboard is now active. Log in to get started.',
+      title: 'Your dashboard is live! 🎉',
+      subtitle: 'Your Upskillab CRM account has been activated',
+      body: `
+        <p style="margin:0 0 6px">Hello,</p>
+        <p style="margin:0">Great news — your account has been approved and your <b>Upskillab CRM dashboard</b> is now active. You can log in and start working right away.</p>
+        ${this.brandDetails([
+          ['Employee ID', this.esc(employeeId)],
+          ['Login email', this.esc(email)],
+        ])}
+        ${this.brandButton(url, 'Open my dashboard →')}
+        <p style="margin:0 0 22px;font-size:12px;color:#94a3b8;word-break:break-all">Or copy this link: <a href="${url}" style="color:#f86306">${url}</a></p>
+        <p style="margin:0 0 8px;font-weight:700;color:#0f172a">Getting started</p>
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="font-size:14px;color:#334155">
+          <tr><td style="padding:3px 10px 3px 0;color:#f86306;font-weight:700;vertical-align:top">1</td><td style="padding:3px 0">Log in with your email and password.</td></tr>
+          <tr><td style="padding:3px 10px 3px 0;color:#f86306;font-weight:700;vertical-align:top">2</td><td style="padding:3px 0">Complete your profile and mark your attendance every working day.</td></tr>
+          <tr><td style="padding:3px 10px 3px 0;color:#f86306;font-weight:700;vertical-align:top">3</td><td style="padding:3px 0">Keep your Employee ID handy for HR and payroll queries.</td></tr>
+        </table>`,
+    });
 
-    return this.sendMail(email, 'CRM UPDATE', html);
+    return this.sendMail(email, 'Your Upskillab CRM dashboard is now active', html, {
+      attachments: this.logoAttachment(),
+    });
   }
 
   async onboardingLink(email: string, name: string, link: string) {
@@ -187,7 +314,7 @@ export class EmailService {
   /**
    * Joining-day email (sent to the personal email): company email login and
    * the CRM login – the company email is also the CRM login email, and the
-   * CRM password was generated by the system.
+   * CRM password is FirstName@<first 4 phone digits>.
    */
   async joiningCredentials(
     email: string,
@@ -220,7 +347,7 @@ export class EmailService {
 
        <h3 style="margin:22px 0 8px;font-size:15px;color:#f86306">2. Upskillab CRM</h3>
        ${table(row('Login email', c.companyEmail) + row('Password', c.crmPassword, true) + link(c.crmLoginUrl, 'Open CRM login'))}
-       <p style="font-size:13px;color:#475569;margin:8px 0 0">Your company email is also your CRM login email. The CRM password above was generated automatically by the system.</p>
+       <p style="font-size:13px;color:#475569;margin:8px 0 0">Your company email is also your CRM login email. Your CRM password is your first name, then <b>@</b>, then the first 4 digits of your mobile number (for example <i>Rahul@9876</i>).</p>
 
        <h3 style="margin:24px 0 8px;font-size:15px;color:#0f172a">Instructions</h3>
        <ol style="margin:0;padding-left:20px;color:#334155;font-size:14px">

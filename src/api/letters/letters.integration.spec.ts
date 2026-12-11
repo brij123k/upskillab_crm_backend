@@ -172,7 +172,7 @@ describe('HR letters', () => {
     expect(notes.find((n) => n.recipients.userIds.includes(String(ADMIN))).metadata.redirectUrl).toBe('/admin/users');
   });
 
-  it('approve account → activate on the joining day: company email becomes the CRM login, password generated', async () => {
+  it('approve account → activate on the joining day: company email becomes the CRM login, password = FirstName@first 4 phone digits', async () => {
     const creds = { companyEmail: 'r@upskillab.com', companyEmailPassword: 'p' };
     await expect(svc.activateJoining(String(CAND), creds, hr(['joining']))).rejects.toThrow('Approve the account');
     const a: any = await svc.approveAccount(String(CAND), {}, hr(['offer_letters']));
@@ -197,14 +197,14 @@ describe('HR letters', () => {
     const mail = mails.filter((m) => m.kind === 'credentials').pop()!;
     expect(mail.to).toBe('riya@x.com'); // personal email, not the new company email
     expect(mail.data).toMatchObject({ companyEmail: 'r@upskillab.com', companyEmailPassword: 'Mail#1', mailLoginUrl: 'https://mail.test', crmLoginUrl: 'https://crm.test/login' });
-    expect(mail.data.crmPassword).toMatch(/^(?=.*[A-Z])(?=.*[a-z])(?=.*\d)(?=.*[@#$%&*]).{10}$/);
+    expect(mail.data.crmPassword).toBe('Riya@9999');
     expect(await bcrypt.compare(mail.data.crmPassword, u.password)).toBe(true);
 
-    // sending again: still to the personal email, with a new working password
+    // sending again: still to the personal email, password reset to the same rule
     const again: any = await svc.activateJoining(String(CAND), { companyEmail: 'r@upskillab.com', companyEmailPassword: 'Mail#1', resendOnly: true }, hr(['joining']));
     expect(again.sentTo).toBe('riya@x.com');
     const mail2 = mails.filter((m) => m.kind === 'credentials').pop()!;
-    expect(mail2.data.crmPassword).not.toBe(mail.data.crmPassword);
+    expect(mail2.data.crmPassword).toBe('Riya@9999');
     const u2: any = await userModel.findById(CAND).lean();
     expect(await bcrypt.compare(mail2.data.crmPassword, u2.password)).toBe(true);
   });

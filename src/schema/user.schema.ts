@@ -176,7 +176,8 @@ User extends Document {
   @Prop({ required: true })
   number: string;
 
-  @Prop({ required: true })
+  // Empty until joining day (CRM password = FirstName@<first 4 phone digits>).
+  @Prop()
   password: string;
 
   @Prop({ enum: UserStatus, default: UserStatus.INACTIVE })

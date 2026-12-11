@@ -201,7 +201,9 @@ export class LettersService {
             netMonthly: b.netMonthly,
             earnings: (b.earnings || []).map((l: any) => ({ name: l.name, monthly: l.monthly, annual: l.annual })),
             deductions: (b.deductions || []).map((l: any) => ({ name: l.name, monthly: l.monthly, annual: l.annual })),
-            employerContributions: (b.employerContributions || []).map((l: any) => ({ name: l.name, monthly: l.monthly, annual: l.annual })),
+            employerContributions: (b.employerContributions || []).map((l: any) => ({ name: l.name, monthly: l.monthly, annual: l.annual, inCtc: !!l.inCtc })),
+            employerPfInCtc: !!b.employerPfInCtc,
+            pfCategory: b.pfCategory || null,
           }
         : null,
       onboardingStatus: u.onboarding?.status || 'not_shared',
@@ -314,26 +316,24 @@ export class LettersService {
     return this.offerState(employeeId);
   }
 
-  /** Random CRM password: 10 characters with upper, lower, digit and a symbol. */
-  generatePassword() {
-    const sets = ['ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnpqrstuvwxyz', '23456789', '@#$%&*'];
-    const all = sets.join('');
-    const bytes = randomBytes(10);
-    const chars = Array.from(bytes, (b, i) => (i < sets.length ? sets[i][b % sets[i].length] : all[b % all.length]));
-    // shuffle so the required characters are not always first
-    const order = randomBytes(chars.length);
-    return chars
-      .map((c, i) => ({ c, k: order[i] }))
-      .sort((x, y) => x.k - y.k)
-      .map((x) => x.c)
-      .join('');
+  /**
+   * CRM password: employee's first name + "@" + first 4 digits of the phone
+   * number, e.g. "Rahul Sharma" / 9876543210 -> "Rahul@9876".
+   */
+  crmPasswordFor(name: string, number: string) {
+    const first = String(name || '').trim().split(/\s+/)[0] || 'Employee';
+    const firstName = first.charAt(0).toUpperCase() + first.slice(1).toLowerCase();
+    let digits = String(number || '').replace(/\D/g, '');
+    if (digits.length > 10) digits = digits.slice(-10);
+    if (digits.length < 4) throw new BadRequestException('This employee has no valid phone number – update it before activating');
+    return `${firstName}@${digits.slice(0, 4)}`;
   }
 
   /**
    * Joining day: activate the panel and email the login details.
-   * The company email becomes the CRM login and the CRM password is generated
-   * here. The email goes to the personal email the employee registered with.
-   * Sending again generates a new CRM password.
+   * The company email becomes the CRM login and the CRM password is
+   * FirstName@<first 4 phone digits>. The email goes to the personal email
+   * the employee registered with. Sending again resets the CRM password to it.
    */
   async activateJoining(
     employeeId: string,
@@ -360,7 +360,7 @@ export class LettersService {
     const joinedOn = dto.joinedOn && DATE_RE.test(dto.joinedOn) ? dto.joinedOn : u.joining?.joinedOn || this.today();
     // Keep the email they registered with – the credentials are sent there.
     const personalEmail = u.joining?.personalEmail || u.email;
-    const crmPassword = this.generatePassword();
+    const crmPassword = this.crmPasswordFor(u.name, u.number);
 
     const set: any = {
       email: companyEmail,
@@ -401,7 +401,7 @@ export class LettersService {
       sentTo: personalEmail,
       message: emailSent
         ? `Panel activated – login details emailed to ${personalEmail}`
-        : 'Panel activated, but the email could not be sent. Use "Email login details again" (it creates a new CRM password).',
+        : 'Panel activated, but the email could not be sent. Use "Email login details again".',
     };
   }
 

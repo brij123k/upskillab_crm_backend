@@ -60,6 +60,16 @@ export class Subscription {
         failureReason: String,
         paymentStatus: String,
         lastEventType: String,
+        /** Set when the creator of the order was told this installment is overdue. */
+        overdueNotifiedAt: Date,
+        /** One-time Razorpay Payment Link for an overdue installment. */
+        paymentLinkId: String,
+        paymentLinkUrl: String,
+        paymentLinkStatus: String,
+        paymentLinkCreatedAt: Date,
+        paymentLinkExpiresAt: Date,
+        /** autopay | payment_link */
+        paidVia: String,
       },
     ],
     default: [],
@@ -89,6 +99,36 @@ export class Subscription {
 
   @Prop({ default: 'PENDING_AUTH' })
   status: string;
+
+  /** Cashfree (legacy, default) | Razorpay */
+  @Prop({ default: 'Cashfree' })
+  gateway: string;
+
+  /** Razorpay plan_xxx created for this subscription. */
+  @Prop()
+  razorpayPlanId: string;
+
+  /** Link the student opens to set up the autopay mandate (Razorpay short_url). */
+  @Prop()
+  authLink: string;
+
+  /** Employee who created the order (gets the overdue installment notifications). */
+  @Prop({ type: Types.ObjectId, ref: 'User' })
+  counsellorId: Types.ObjectId;
+
+  /** Razorpay counters, refreshed from every webhook. */
+  @Prop()
+  paidCount: number;
+
+  @Prop()
+  remainingCount: number;
+
+  @Prop()
+  nextChargeAt: Date;
+
+  /** Set when the plan was changed before authorisation and a new Razorpay subscription replaced this one. */
+  @Prop()
+  replacedAt: Date;
 }
 
 export const SubscriptionSchema = SchemaFactory.createForClass(Subscription);

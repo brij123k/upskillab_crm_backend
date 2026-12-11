@@ -33,9 +33,11 @@ export class CreateLeaveDto {
   @IsString()
   reason: string;
 
-  @ApiProperty()
+  /** Ignored: leave requests go to the Admin-role users. */
+  @ApiProperty({ required: false })
+  @IsOptional()
   @IsMongoId()
-  reportToUserId: string;
+  reportToUserId?: string;
 
   @ApiProperty({
     required: false,
