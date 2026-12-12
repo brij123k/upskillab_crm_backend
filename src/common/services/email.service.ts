@@ -210,25 +210,88 @@ export class EmailService {
     // Shown to the employee as the sender. The SMTP account must be allowed
     // to send as this address; override with ONBOARDING_MAIL_FROM if not.
     const from = process.env.ONBOARDING_MAIL_FROM || `Upskillab HR <${hrEmail}>`;
-    const safeName = String(name || '').replace(/[<>&"]/g, '');
-    const html = `
-    <div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;color:#1e293b">
-      <div style="background:#f97316;padding:20px 24px;border-radius:12px 12px 0 0">
-        <h2 style="margin:0;color:#ffffff;font-size:20px">Welcome to Upskillab</h2>
-      </div>
-      <div style="border:1px solid #e2e8f0;border-top:0;padding:24px;border-radius:0 0 12px 12px">
-        <p>Dear ${safeName},</p>
-        <p>We are delighted to have you on board. To complete your joining formalities, please fill in your onboarding form using the secure link below.</p>
-        <p style="margin:24px 0">
-          <a href="${link}" style="background:#f97316;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:bold">Start onboarding</a>
-        </p>
-        <p style="font-size:13px;color:#475569">Please keep these ready: Aadhaar card (front &amp; back), PAN card, bank passbook or cancelled cheque, and your 10th, 12th and Bachelor's marksheets.</p>
-        <p style="font-size:13px;color:#475569">The form can be submitted once. If you need to change anything afterwards, write to us at <a href="mailto:${hrEmail}">${hrEmail}</a>.</p>
-        <p style="font-size:12px;color:#94a3b8;word-break:break-all">If the button does not work, copy this link: ${link}</p>
-        <p>Regards,<br/>HR Team, Upskillab</p>
-      </div>
-    </div>`;
-    return this.sendMail(email, 'Welcome to Upskillab – complete your onboarding', html, {
+    const safeName = this.esc(name);
+    const li = (t: string) => `<li style="margin:4px 0">${t}</li>`;
+   
+const html = `
+<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1e293b;font-size:14px;line-height:1.6">
+
+  <div style="background:#f86306;padding:20px 24px;border-radius:12px 12px 0 0">
+    <h2 style="margin:0;color:#ffffff;font-size:20px">A Warm Welcome to UpSkillab!</h2>
+  </div>
+
+  <div style="border:1px solid #e2e8f0;border-top:0;padding:24px;border-radius:0 0 12px 12px">
+
+    <p>Dear ${safeName},</p>
+
+    <p><b>A Warm Welcome to UpSkillab!</b></p>
+
+    <p>We are excited to welcome you to the UpSkillab family! 🎉</p>
+
+    <p>Congratulations on taking this important step in your professional journey. We believe that great organisations are built by great people, and we are delighted to have you as part of our growing team.</p>
+
+    <p>At UpSkillab, we believe in Learning, Ownership, Innovation and Growth. Your skills, ideas and dedication will play an important role in our collective success. We look forward to building an exciting and rewarding journey together.</p>
+
+    <p style="margin-bottom:4px"><b>Complete Your Joining Formalities</b></p>
+
+    <p>To officially begin your journey with us, please complete your employee onboarding process using the secure link below.</p>
+
+    <p style="margin:24px 0;text-align:center">
+      <a href="${link}" style="background:#f86306;color:#ffffff;text-decoration:none;padding:13px 26px;border-radius:8px;font-weight:bold;display:inline-block;letter-spacing:.3px">START YOUR ONBOARDING</a>
+    </p>
+
+    <p style="margin-bottom:4px"><b>Documents Required</b></p>
+
+    <p style="margin-top:0">Please keep the following documents ready before starting the process:</p>
+
+    <ol style="padding-left:20px;margin-top:4px">
+      ${li('Aadhaar Card (Front &amp; Back)')}
+      ${li('PAN Card')}
+      ${li('Bank Passbook / Cancelled Cheque')}
+      ${li('Class 10th Marksheet')}
+      ${li('Class 12th Marksheet')}
+      ${li("Graduation / Bachelor's Degree Marksheet")}
+      ${li('Recent Passport-size Photograph')}
+    </ol>
+
+    <p style="margin-bottom:4px"><b>Your Next Steps</b></p>
+
+    <ul style="padding-left:20px;margin-top:4px">
+      ${li('Complete the onboarding form with accurate information.')}
+      ${li('Upload all required documents.')}
+      ${li('Review your details carefully before submitting.')}
+      ${li('Keep your registered email address and contact number active for further communication.')}
+    </ul>
+
+    <div style="background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:12px 14px;margin:16px 0">
+      <b>Important:</b> The onboarding form can be submitted only once. In case of any corrections or assistance after submission, please contact our HR team at
+      <a href="mailto:hr@upskillab.com">hr@upskillab.com</a>.
+    </div>
+
+    <p><b>Let's Grow Together!</b></p>
+
+    <p>We don't just offer a workplace; we offer an environment where people learn, take ownership, challenge themselves and grow professionally.</p>
+
+    <p>We wish you tremendous success in your new role and look forward to achieving great milestones together.</p>
+
+    <p><b>Welcome aboard! Your journey with UpSkillab starts here.</b></p>
+
+    <p style="font-size:12px;color:#94a3b8;word-break:break-all">
+      If the button does not work, copy this link into your browser: ${link}
+    </p>
+
+    <p style="margin-top:20px">
+      Warm Regards,<br/>
+      <b>Human Resources Team</b><br/>
+      UpSkillab | A Unit of Trivision Partners Private Limited<br/>
+      Email: <a href="mailto:hr@upskillab.com">hr@upskillab.com</a><br/>
+      Website: <a href="https://www.upskillab.com">www.upskillab.com</a>
+    </p>
+
+  </div>
+</div>`;
+
+    return this.sendMail(email, 'Welcome to UpSkillab | Let\'s Begin Your Journey Together!', html, {
       from,
       replyTo: hrEmail,
     });
@@ -285,28 +348,98 @@ export class EmailService {
 
   async onboardingCorrection(email: string, name: string, link: string, note: string) {
     const { hrEmail, from } = this.hrSender();
-    const html = this.hrLayout(
-      'Please update your onboarding form',
-      `<p>Dear ${this.esc(name)},</p>
-       <p>Thank you for submitting your onboarding form. Our HR team needs a few corrections before we can approve it:</p>
-       <div style="background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:12px 14px;white-space:pre-wrap">${this.esc(note)}</div>
-       <p>Your form is open again with everything you filled in. Please make the changes and submit it once more.</p>
-       ${this.button(link, 'Update my form')}
-       <p style="font-size:12px;color:#94a3b8;word-break:break-all">If the button does not work, copy this link: ${link}</p>`,
-    );
-    return this.sendMail(email, 'Action needed – update your Upskillab onboarding form', html, { from, replyTo: hrEmail });
+    
+const html = `
+<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1e293b;font-size:14px;line-height:1.6">
+
+  <div style="background:#f86306;padding:20px 24px;border-radius:12px 12px 0 0">
+    <h2 style="margin:0;color:#ffffff;font-size:20px">Action Required: Update Your Onboarding Form</h2>
+  </div>
+
+  <div style="border:1px solid #e2e8f0;border-top:0;padding:24px;border-radius:0 0 12px 12px">
+
+    <p>Dear ${this.esc(name)},</p>
+
+    <p>Thank you for submitting your onboarding form.</p>
+
+    <p>During the verification process, our HR team identified an issue with the <b>${this.esc(note)}</b> provided in your application. We request you to review and update this information before we proceed with your onboarding approval.</p>
+
+    <p>Your onboarding form has been reopened, and all previously submitted information has been retained. You only need to make the necessary correction and resubmit the form.</p>
+
+    <p><b>Please follow the steps below:</b></p>
+
+    <ol style="padding-left:20px;margin-top:4px">
+      <li style="margin:4px 0">Click on the <b>Update My Form</b> button.</li>
+      <li style="margin:4px 0">Review and correct your PAN details.</li>
+      <li style="margin:4px 0">Verify the updated information and resubmit the form.</li>
+    </ol>
+
+    <p style="margin:24px 0;text-align:center">
+      <a href="${link}" style="background:#f86306;color:#ffffff;text-decoration:none;padding:13px 26px;border-radius:8px;font-weight:bold;display:inline-block;letter-spacing:.3px">
+        Update My Onboarding Form
+      </a>
+    </p>
+
+    <p>We request you to complete this correction at the earliest to avoid any delay in your joining formalities and employee documentation.</p>
+
+    <p>In case of any assistance, please contact us at <a href="mailto:hr@upskillab.com">hr@upskillab.com</a>.</p>
+
+    <p>Thank you for your prompt attention and cooperation.</p>
+
+    <p style="margin-top:20px">
+      Best Regards,<br/>
+      <b>HR &amp; People Operations Team</b><br/>
+      <b>UpSkillab</b>
+    </p>
+
+  </div>
+</div>`;
+
+    return this.sendMail(email, 'Action Required: Update Your UpSkillab Onboarding Form', html, { from, replyTo: hrEmail });
   }
 
   async offerLetter(email: string, name: string, link: string, opts: { designation?: string; joiningDate?: string; fileUrl?: string; number?: string }) {
     const { hrEmail, from } = this.hrSender();
-    const html = this.hrLayout(
-      'Your offer letter from Upskillab',
-      `<p>Dear ${this.esc(name)},</p>
-       <p>We are pleased to offer you the position of <b>${this.esc(opts.designation || 'the role discussed')}</b> at Upskillab${opts.joiningDate ? `, with an expected joining date of <b>${this.esc(opts.joiningDate)}</b>` : ''}.</p>
-       <p>Your offer letter is attached. Please open the link below to read it and tell us whether you <b>accept</b> or <b>decline</b> the offer.</p>
-       ${this.button(link, 'View & respond to the offer')}
-       <p style="font-size:12px;color:#94a3b8;word-break:break-all">If the button does not work, copy this link: ${link}</p>`,
-    );
+   
+const html = this.hrLayout(
+  'Your Offer Letter from UpSkillab',
+  `<p>Dear ${this.esc(name)},</p>
+
+   <p>Congratulations! 🎉</p>
+
+   <p>We are delighted to extend an offer of employment to you at UpSkillab. We are excited about the possibility of having you join our growing team and look forward to the skills, ideas and dedication you will bring to our organisation.</p>
+
+   <p>We are pleased to offer you the position of <b>${this.esc(opts.designation || 'the role discussed')}</b> at UpSkillab${opts.joiningDate ? `, with an expected joining date of <b>${this.esc(opts.joiningDate)}</b>` : ''}.</p>
+
+   <p>At UpSkillab, we believe in Learning, Ownership, Innovation and Growth. We look forward to building an exciting and rewarding professional journey together.</p>
+
+   <p><b>Your Offer Letter</b></p>
+
+   <p>Your offer letter is attached. Please review the offer details carefully and use the secure link below to read your offer letter and formally communicate your decision by selecting whether you <b>accept</b> or <b>decline</b> the offer.</p>
+
+   ${this.button(link, 'View & Respond to the Offer')}
+
+   <p>We request you to review and respond to the offer at your earliest convenience so that we can proceed with the next steps of your joining formalities.</p>
+
+   <p>If you have any questions or require clarification regarding the offer, please feel free to contact our HR team.</p>
+
+   <p><b>Let's Grow Together!</b></p>
+
+   <p>We believe that great organisations are built by great people, and we look forward to welcoming you to the UpSkillab family.</p>
+
+   <p>Congratulations once again, and we wish you a successful journey ahead!</p>
+
+   <p style="font-size:12px;color:#94a3b8;word-break:break-all">If the button does not work, copy this link: ${link}</p>
+
+   <p style="margin-top:20px">
+     Warm Regards,<br/>
+     <b>Human Resources Team</b><br/>
+     UpSkillab | A Unit of Trivision Partners Private Limited<br/>
+     Email: <a href="mailto:hr@upskillab.com">hr@upskillab.com</a><br/>
+     Website: <a href="https://www.upskillab.com">www.upskillab.com</a>
+   </p>`,
+);
+
     const attachments = await this.pdfAttachment(opts.fileUrl, `Upskillab-Offer-Letter${opts.number ? `-${opts.number.replace(/[^A-Za-z0-9-]/g, '-')}` : ''}.pdf`);
     return this.sendMail(email, 'Offer letter – Upskillab', html, { from, replyTo: hrEmail, attachments });
   }

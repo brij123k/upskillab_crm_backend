@@ -91,4 +91,13 @@ app.enableCors();
   await app.listen(process.env.PORT ?? 3000);
 }
 
+// A rejected promise nobody awaited (e.g. a background email / Mongo DNS blip)
+// must not take the whole server down: log it and keep serving requests.
+process.on('unhandledRejection', (reason: any) => {
+  console.error('[unhandledRejection]', reason?.stack || reason);
+});
+process.on('uncaughtException', (err: any) => {
+  console.error('[uncaughtException]', err?.stack || err);
+});
+
 bootstrap();

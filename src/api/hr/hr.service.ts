@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectModel } from '@nestjs/mongoose';
@@ -201,8 +202,19 @@ export class HrService {
     }
     if (file.size > 10 * 1024 * 1024) throw new BadRequestException('File must be 10 MB or smaller');
     const allowed = ['documents', 'expenses', 'letters'];
-    const data = await this.uploader.uploadFile(file, `hr/${allowed.includes(folder) ? folder : 'documents'}`);
-    return { success: true, data };
+    const kb = Math.round(file.size / 1024);
+    const started = Date.now();
+    try {
+      const data = await this.uploader.uploadFile(file, `hr/${allowed.includes(folder) ? folder : 'documents'}`);
+      this.logger.log(`Upload ok: ${folder} ${file.originalname} ${kb} KB, S3 ${Date.now() - started} ms`);
+      return { success: true, data };
+    } catch (e: any) {
+      // Logged so a failing upload shows the real cause (S3 vs network vs credentials).
+      this.logger.error(
+        `Upload FAILED: ${folder} ${file.originalname} ${kb} KB after ${Date.now() - started} ms – ${e?.name || 'Error'}: ${e?.message} (http ${e?.$metadata?.httpStatusCode ?? '-'}, attempts ${e?.$metadata?.attempts ?? '-'})`,
+      );
+      throw new ServiceUnavailableException(`Could not store the file on AWS S3 (${e?.name || 'error'}). Please try again.`);
+    }
   }
 
   /* ------------------------------------------------------------------ */

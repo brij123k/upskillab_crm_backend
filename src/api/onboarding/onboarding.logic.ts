@@ -2,7 +2,9 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -149,6 +151,8 @@ function cleanExperience(exp: any) {
 
 @Injectable()
 export class OnboardingLogic {
+  private readonly logger = new Logger('Onboarding');
+
   constructor(
     @InjectModel(User.name) private readonly userModel: Model<User>,
     @InjectModel(Profile.name) private readonly profileModel: Model<Profile>,
@@ -563,7 +567,17 @@ export class OnboardingLogic {
       throw new BadRequestException('File must be 5 MB or smaller');
     }
 
-    const uploaded = await this.fileUploader.uploadProfileImage(file);
-    return { success: true, message: 'File uploaded', data: uploaded };
+    const kb = Math.round(file.size / 1024);
+    const started = Date.now();
+    try {
+      const uploaded = await this.fileUploader.uploadProfileImage(file);
+      this.logger.log(`Onboarding upload ok: user ${user._id} ${file.mimetype} ${kb} KB, S3 ${Date.now() - started} ms`);
+      return { success: true, message: 'File uploaded', data: uploaded };
+    } catch (e: any) {
+      this.logger.error(
+        `Onboarding upload FAILED: user ${user._id} ${file.mimetype} ${kb} KB after ${Date.now() - started} ms – ${e?.name || 'Error'}: ${e?.message}`,
+      );
+      throw new ServiceUnavailableException('Could not save the file right now. Please try uploading again.');
+    }
   }
 }

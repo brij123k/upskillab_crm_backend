@@ -9,6 +9,8 @@ import { randomUUID } from 'crypto';
 export class FileUploaderService {
   private readonly s3 = new S3Client({
     region: process.env.AWS_REGION,
+    // Retry transient S3/network errors a few times before giving up.
+    maxAttempts: 5,
     credentials: {
       accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
       secretAccessKey:

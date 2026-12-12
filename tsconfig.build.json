@@ -1,4 +1,8 @@
 {
   "extends": "./tsconfig.json",
-  "exclude": ["node_modules", "test", "dist", "**/*spec.ts"]
+  "include": ["src/**/*"],
+  "exclude": ["node_modules", "test", "dist", "**/*spec.ts"],
+  "watchOptions": {
+    "excludeDirectories": ["**/node_modules", "dist", ".git", ".vs", ".agents", "_backups", "docs", "test"]
+  }
 }
