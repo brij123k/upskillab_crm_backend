@@ -214,7 +214,7 @@ export class EmailService {
     const li = (t: string) => `<li style="margin:4px 0">${t}</li>`;
    
 const html = `
-<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1e293b;font-size:14px;line-height:1.6">
+<div style="font-family:Arial,Helvetica,sans-serif;width:100%;margin:0;box-sizing:border-box;color:#1e293b;font-size:14px;line-height:1.6">
 
   <div style="background:#f86306;padding:20px 24px;border-radius:12px 12px 0 0">
     <h2 style="margin:0;color:#ffffff;font-size:20px">A Warm Welcome to UPSKILLAB!</h2>
@@ -315,7 +315,7 @@ const html = `
   private hrLayout(title: string, body: string) {
     const { hrEmail } = this.hrSender();
     return `
-    <div style="font-family:Arial,Helvetica,sans-serif;max-width:580px;margin:0 auto;color:#1e293b">
+    <div style="font-family:Arial,Helvetica,sans-serif;width:100%;margin:0;box-sizing:border-box;color:#1e293b">
       <div style="background:#f86306;padding:20px 24px;border-radius:12px 12px 0 0">
         <h2 style="margin:0;color:#ffffff;font-size:20px">${title}</h2>
       </div>
@@ -350,7 +350,7 @@ const html = `
     const { hrEmail, from } = this.hrSender();
     
 const html = `
-<div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1e293b;font-size:14px;line-height:1.6">
+<div style="font-family:Arial,Helvetica,sans-serif;width:100%;margin:0;box-sizing:border-box;color:#1e293b;font-size:14px;line-height:1.6">
 
   <div style="background:#f86306;padding:20px 24px;border-radius:12px 12px 0 0">
     <h2 style="margin:0;color:#ffffff;font-size:20px">Action Required: Update Your Onboarding Form</h2>
