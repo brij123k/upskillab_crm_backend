@@ -217,20 +217,20 @@ const html = `
 <div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#1e293b;font-size:14px;line-height:1.6">
 
   <div style="background:#f86306;padding:20px 24px;border-radius:12px 12px 0 0">
-    <h2 style="margin:0;color:#ffffff;font-size:20px">A Warm Welcome to UpSkillab!</h2>
+    <h2 style="margin:0;color:#ffffff;font-size:20px">A Warm Welcome to UPSKILLAB!</h2>
   </div>
 
   <div style="border:1px solid #e2e8f0;border-top:0;padding:24px;border-radius:0 0 12px 12px">
 
     <p>Dear ${safeName},</p>
 
-    <p><b>A Warm Welcome to UpSkillab!</b></p>
+    <p><b>A Warm Welcome to UPSKILLAB!</b></p>
 
-    <p>We are excited to welcome you to the UpSkillab family! 🎉</p>
+    <p>We are excited to welcome you to the UPSKILLAB family! 🎉</p>
 
-    <p>Congratulations on taking this important step in your professional journey. We believe that great organisations are built by great people, and we are delighted to have you as part of our growing team.</p>
+    <p><b>Congratulations on taking this important step in your professional journey.</b> </br> We believe that great organisations are built by great people, and we are delighted to have you as part of our growing team.</p>
 
-    <p>At UpSkillab, we believe in Learning, Ownership, Innovation and Growth. Your skills, ideas and dedication will play an important role in our collective success. We look forward to building an exciting and rewarding journey together.</p>
+    <p>At UPSKILLAB, we believe in Learning, Ownership, Innovation and Growth. Your skills, ideas and dedication will play an important role in our collective success. We look forward to building an exciting and rewarding journey together.</p>
 
     <p style="margin-bottom:4px"><b>Complete Your Joining Formalities</b></p>
 
@@ -274,16 +274,16 @@ const html = `
 
     <p>We wish you tremendous success in your new role and look forward to achieving great milestones together.</p>
 
-    <p><b>Welcome aboard! Your journey with UpSkillab starts here.</b></p>
+    <p><b>Welcome aboard! Your journey with UPSKILLAB starts here.</b></p>
 
     <p style="font-size:12px;color:#94a3b8;word-break:break-all">
-      If the button does not work, copy this link into your browser: ${link}
+      If the button does not work, copy this link into your browser: <a href="${link}">Click Here</a>
     </p>
 
     <p style="margin-top:20px">
       Warm Regards,<br/>
       <b>Human Resources Team</b><br/>
-      UpSkillab | A Unit of Trivision Partners Private Limited<br/>
+      UPSKILLAB | A Unit of Trivision Partners Private Limited<br/>
       Email: <a href="mailto:hr@upskillab.com">hr@upskillab.com</a><br/>
       Website: <a href="https://www.upskillab.com">www.upskillab.com</a>
     </p>
@@ -291,7 +291,7 @@ const html = `
   </div>
 </div>`;
 
-    return this.sendMail(email, 'Welcome to UpSkillab | Let\'s Begin Your Journey Together!', html, {
+    return this.sendMail(email, 'Welcome to UPSKILLAB | Let\'s Begin Your Journey Together!', html, {
       from,
       replyTo: hrEmail,
     });
@@ -369,14 +369,14 @@ const html = `
     <p><b>Please follow the steps below:</b></p>
 
     <ol style="padding-left:20px;margin-top:4px">
-      <li style="margin:4px 0">Click on the <b>Update My Form</b> button.</li>
+      <li style="margin:4px 0">Click on the <b>Update Your Onboarding Form</b> button.</li>
       <li style="margin:4px 0">Review and correct your PAN details.</li>
       <li style="margin:4px 0">Verify the updated information and resubmit the form.</li>
     </ol>
 
     <p style="margin:24px 0;text-align:center">
       <a href="${link}" style="background:#f86306;color:#ffffff;text-decoration:none;padding:13px 26px;border-radius:8px;font-weight:bold;display:inline-block;letter-spacing:.3px">
-        Update My Onboarding Form
+        Update Your Onboarding Form
       </a>
     </p>
 
@@ -389,56 +389,63 @@ const html = `
     <p style="margin-top:20px">
       Best Regards,<br/>
       <b>HR &amp; People Operations Team</b><br/>
-      <b>UpSkillab</b>
+      <b>UPSKILLAB</b>
     </p>
 
   </div>
 </div>`;
 
-    return this.sendMail(email, 'Action Required: Update Your UpSkillab Onboarding Form', html, { from, replyTo: hrEmail });
+    return this.sendMail(email, 'Action Required: Update Your UPSKILLAB Onboarding Form', html, { from, replyTo: hrEmail });
   }
 
   async offerLetter(email: string, name: string, link: string, opts: { designation?: string; joiningDate?: string; fileUrl?: string; number?: string }) {
     const { hrEmail, from } = this.hrSender();
    
+
 const html = this.hrLayout(
-  'Your Offer Letter from UpSkillab',
+  'Congratulations! Your Offer Letter from UPSKILLAB',
   `<p>Dear ${this.esc(name)},</p>
 
-   <p>Congratulations! 🎉</p>
+   <p><b>Congratulations! 🎉</b></p>
 
-   <p>We are delighted to extend an offer of employment to you at UpSkillab. We are excited about the possibility of having you join our growing team and look forward to the skills, ideas and dedication you will bring to our organisation.</p>
+   <p>We are delighted to offer you an opportunity to join <b>UPSKILLAB, a Unit of Trivision Partners Private Limited</b>. We are excited about the prospect of having you as part of our growing team and look forward to the skills, experience, and dedication you will bring to our organisation.</p>
 
-   <p>We are pleased to offer you the position of <b>${this.esc(opts.designation || 'the role discussed')}</b> at UpSkillab${opts.joiningDate ? `, with an expected joining date of <b>${this.esc(opts.joiningDate)}</b>` : ''}.</p>
+   <p>We are pleased to offer you the position of <b>${this.esc(opts.designation || 'the role discussed')}</b> at UPSKILLAB${opts.joiningDate ? `, with an expected joining date of <b>${this.esc(opts.joiningDate)}</b>` : ''}.</p>
 
-   <p>At UpSkillab, we believe in Learning, Ownership, Innovation and Growth. We look forward to building an exciting and rewarding professional journey together.</p>
+   <p>At UPSKILLAB, we believe in fostering a culture built on <b>Learning, Ownership, Innovation, and Growth</b>. We are confident that this opportunity will mark the beginning of a rewarding professional journey, and we look forward to growing together.</p>
 
    <p><b>Your Offer Letter</b></p>
 
-   <p>Your offer letter is attached. Please review the offer details carefully and use the secure link below to read your offer letter and formally communicate your decision by selecting whether you <b>accept</b> or <b>decline</b> the offer.</p>
+   <p>Your official offer letter is attached to this email. We request you to review the document carefully, including the employment terms, compensation details, and other relevant information.</p>
+
+   <p>To formally communicate your decision, please use the secure link below to review your offer and <b>Accept</b>the offer.</p>
 
    ${this.button(link, 'View & Respond to the Offer')}
 
-   <p>We request you to review and respond to the offer at your earliest convenience so that we can proceed with the next steps of your joining formalities.</p>
+   <p>We kindly request you to review and respond to the offer at your earliest convenience so that our HR team can proceed with the necessary joining formalities and documentation.</p>
 
-   <p>If you have any questions or require clarification regarding the offer, please feel free to contact our HR team.</p>
+   <p><b>Need Assistance?</b></p>
+
+   <p>If you have any questions or require clarification regarding your offer, employment terms, or joining process, please feel free to contact our HR team. We will be happy to assist you.</p>
 
    <p><b>Let's Grow Together!</b></p>
 
-   <p>We believe that great organisations are built by great people, and we look forward to welcoming you to the UpSkillab family.</p>
+   <p>We believe that great organisations are built by great people. We look forward to welcoming you to the UPSKILLAB family and building a successful professional journey together.</p>
 
-   <p>Congratulations once again, and we wish you a successful journey ahead!</p>
+   <p>Once again, congratulations on this achievement. We wish you all the best for this exciting new chapter!</p>
 
-   <p style="font-size:12px;color:#94a3b8;word-break:break-all">If the button does not work, copy this link: ${link}</p>
+   <p style="font-size:12px;color:#94a3b8;word-break:break-all">If the button does not work, copy and paste this link into your browser: ${link}</p>
 
    <p style="margin-top:20px">
      Warm Regards,<br/>
      <b>Human Resources Team</b><br/>
-     UpSkillab | A Unit of Trivision Partners Private Limited<br/>
+     UPSKILLAB<br/>
+     A Unit of Trivision Partners Private Limited<br/>
      Email: <a href="mailto:hr@upskillab.com">hr@upskillab.com</a><br/>
      Website: <a href="https://www.upskillab.com">www.upskillab.com</a>
    </p>`,
 );
+
 
     const attachments = await this.pdfAttachment(opts.fileUrl, `Upskillab-Offer-Letter${opts.number ? `-${opts.number.replace(/[^A-Za-z0-9-]/g, '-')}` : ''}.pdf`);
     return this.sendMail(email, 'Offer letter – Upskillab', html, { from, replyTo: hrEmail, attachments });
