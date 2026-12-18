@@ -296,17 +296,26 @@ await this.notificationEngine.handleEvent({
   }
 
   async createBootcampLead(dto: CreateBootcampRegistrationDto) {
-  // 1. Check whether this phone already has a bootcamp lead
+  // 1. Check whether this phone / email already has a lead for THIS bootcamp.
+  // Upskillab sends the bootcamp name (stored as source_campaign): one lead per person per bootcamp,
+  // so someone from an earlier bootcamp shows up again as a New Lead for the new one.
+  const bootcamp = dto.bootcamp?.trim() || undefined;
+  const sameBootcamp = bootcamp ? { source_campaign: bootcamp } : {};
   const existingnumberLead = await this.leadData.findOne({
     phone: dto.phone,
     source: LeadSource.BOOTCAMP,
     isActive: true,
+    ...sameBootcamp,
   });
-    const existingemailLead = await this.leadData.findOne({
-    email: dto.email,
-    source: LeadSource.BOOTCAMP,
-    isActive: true,
-  });
+  // (an empty email filter would match any bootcamp lead)
+  const existingemailLead = dto.email
+    ? await this.leadData.findOne({
+        email: dto.email,
+        source: LeadSource.BOOTCAMP,
+        isActive: true,
+        ...sameBootcamp,
+      })
+    : null;
   const NewStage = await this.leadStageModel.findOne({ name: 'New Lead' }).select('_id');
   const PoolId = await this.poolModel.findOne({ name: 'Inhouse Courses' }).select('_id');
   const adminUser = await this.userModel.findOne({ role: '696f88b60841bc5572ee2385' }).select('_id');
@@ -320,7 +329,8 @@ await this.notificationEngine.handleEvent({
     return {
       success: true,
       message: 'Lead already registered for bootcamp',
-      data: existingnumberLead,
+      // a match on email only used to return null here
+      data: existingnumberLead || existingemailLead,
     };
   }
 
@@ -335,6 +345,7 @@ await this.notificationEngine.handleEvent({
     assignedTo: adminUser?._id,
     reason: dto.profession,
     source: LeadSource.BOOTCAMP,
+    source_campaign: bootcamp,
     modifiedAt: new Date(),
     isActive: true,
     status: LeadStatus.ACTIVE,

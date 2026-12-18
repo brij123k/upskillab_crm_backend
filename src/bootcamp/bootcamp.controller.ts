@@ -2,15 +2,18 @@ import {
   Body,
   Controller,
   Post,
+  UseGuards,
 } from '@nestjs/common';
 
 import {
+  ApiHeader,
   ApiOperation,
   ApiTags,
 } from '@nestjs/swagger';
+import { BootcampApiKeyGuard } from './bootcamp-api-key.guard';
 import { LeadLogic } from 'src/api/lead_management/lead/lead.logic';
 import { PaymentService } from 'src/api/order_management/payment/payment.service';
-import { CreateBootcampRegistrationDto } from 'src/dto/BootcampRegistration.dto';
+import { BootcampPaymentStatusDto, CreateBootcampRegistrationDto } from 'src/dto/BootcampRegistration.dto';
 import { BootCampService } from './bootcamp.service';
 ;
 
@@ -45,6 +48,19 @@ async createBootcampPaymentLink(
 ) {
   return this.paymentService.createBootcampPaymentLink(body);
 }
+
+  /**
+   * Upskillab backend → CRM: the student paid (or the payment failed) on the bootcamp payment page.
+   * paid   → lead moves to "Bootcamp Registered"
+   * failed → lead stays / goes back to "New Lead" (never downgrades a lead that is already registered)
+   */
+  @Post('payment-status')
+  @UseGuards(BootcampApiKeyGuard)
+  @ApiHeader({ name: 'x-api-key', required: true })
+  @ApiOperation({ summary: 'Upskillab → CRM: bootcamp payment result (moves the lead stage)' })
+  paymentStatus(@Body() dto: BootcampPaymentStatusDto) {
+    return this.bootCampService.updatePaymentStatus(dto);
+  }
 
  @Post('payment/webhook')
   @ApiOperation({

@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ForbiddenException,
+  GoneException,
   Injectable,
   Logger,
   NotFoundException,
@@ -24,7 +25,7 @@ import { UserLogic } from '../user/user.logic';
 import { NotificationEngineService } from 'src/notifications/services/notification-engine.service';
 import { NOTIFICATION_EVENT } from 'src/notifications/enums/notification-event.enum';
 import { NOTIFICATION_ENTITY } from 'src/notifications/enums/notification-entity.enum';
-import { getBusinessTimezone, toDateKey } from '../order_management/financial/order-financial.util';
+import { getBusinessTimezone, startOfDayInTimezone, toDateKey } from '../order_management/financial/order-financial.util';
 
 /**
  * Letter permissions (module "hr"):
@@ -108,8 +109,31 @@ export class LettersService {
   }
 
   private publicBase(req?: any, baseUrl?: string) {
-    const candidate = process.env.CRM_FRONTEND_URL || baseUrl || req?.headers?.origin || '';
-    return /^https?:\/\//i.test(candidate) ? candidate.replace(/\/+$/, '') : '';
+    // Links go to candidates: never a localhost / dev address (an email sent
+    // from a local run would otherwise carry a link nobody else can open).
+    const ok = (v?: string) => !!v && /^https?:\/\//i.test(v) && !/^https?:\/\/(localhost|127\.|0\.0\.0\.0|192\.168\.|10\.)/i.test(v);
+    const candidate = [process.env.CRM_FRONTEND_URL, baseUrl, req?.headers?.origin].find(ok) || 'https://crm.upskillab.in';
+    return candidate.replace(/\/+$/, '');
+  }
+
+  /**
+   * Onboarding salary saved without an "effective from" date starts on the
+   * joining date: move it (and its revision) whenever the joining date is set.
+   */
+  private async salaryFollowsJoining(userId: any, joiningDate?: string) {
+    if (!joiningDate || !DATE_RE.test(joiningDate)) return;
+    const at = startOfDayInTimezone(joiningDate, getBusinessTimezone());
+    const s: any = await this.db
+      .collection('salarystructures')
+      .findOne({ employeeId: oid(String(userId)), status: 'approved', source: 'onboarding', followsJoiningDate: true }, { sort: { createdAt: -1 } });
+    if (!s || new Date(s.effectiveFrom).getTime() === at.getTime()) return;
+    try {
+      await this.db.collection('salarystructures').updateOne({ _id: s._id }, { $set: { effectiveFrom: at } });
+      await this.db.collection('salaryrevisions').updateMany({ toStructureId: s._id }, { $set: { effectiveFrom: at } });
+    } catch (e: any) {
+      // e.g. another approved structure already starts on that day
+      this.logger.warn(`Salary start not moved to joining date ${joiningDate} for ${userId}: ${e?.message}`);
+    }
   }
 
   private async findUser(id: string) {
@@ -283,11 +307,16 @@ export class LettersService {
       'offerLetter.generatedAt': new Date(),
       'offerLetter.generatedBy': oid(this.me(user)),
     };
-    // A new letter replaces the old one: the old accept / decline link stops working.
+    // A new letter replaces the old one. The candidate's link keeps working
+    // (same token): an offer already sent stays open and shows the new letter;
+    // after a decline the old link waits for the new letter to be sent.
+    const wasSent = u.offerLetter?.status === OfferLetterStatus.SENT && !!u.offerLetter?.token;
+    if (wasSent) set['offerLetter.status'] = OfferLetterStatus.SENT;
     await this.userModel.updateOne(
       { _id: u._id },
-      { $set: set, $unset: { 'offerLetter.token': '', 'offerLetter.respondedAt': '', 'offerLetter.declineReason': '', 'offerLetter.sentAt': '' } },
+      { $set: set, $unset: { 'offerLetter.respondedAt': '', 'offerLetter.declineReason': '' } },
     );
+    await this.salaryFollowsJoining(u._id, dto.joiningDate);
     return this.offerState(employeeId);
   }
 
@@ -342,6 +371,7 @@ export class LettersService {
       set['offerLetter.joiningDate'] = dto.joiningDate;
     }
     await this.userModel.updateOne({ _id: u._id }, { $set: set });
+    await this.salaryFollowsJoining(u._id, dto?.joiningDate || u.offerLetter?.joiningDate);
     return this.offerState(employeeId);
   }
 
@@ -412,6 +442,7 @@ export class LettersService {
     await this.userModel.updateOne({ _id: u._id }, { $set: set });
     if (set['joining.joinedOn']) {
       await this.profileModel.updateOne({ userId: u._id }, { $set: { 'statutoryDetails.dateOfJoining': joinedOn } });
+      await this.salaryFollowsJoining(u._id, joinedOn);
     }
 
     const base = this.publicBase(req);
@@ -443,9 +474,18 @@ export class LettersService {
     return u;
   }
 
+  /** An open (sent, unanswered) offer can be answered until the end of the joining day. */
+  private offerExpired(o: any) {
+    if (o?.status !== OfferLetterStatus.SENT || !DATE_RE.test(String(o?.joiningDate || ''))) return false;
+    return this.today() > o.joiningDate;
+  }
+
   async publicOffer(token: string) {
     const u = await this.findByToken(token);
     const o = u.offerLetter || {};
+    if (this.offerExpired(o)) {
+      throw new GoneException('This offer has expired – the joining date has passed. Please contact HR.');
+    }
     return {
       name: u.name,
       designation: o.designation,
@@ -461,8 +501,14 @@ export class LettersService {
 
   async respond(token: string, dto: { accept: boolean; reason?: string }) {
     const u = await this.findByToken(token);
+    if (u.offerLetter?.status === OfferLetterStatus.GENERATED) {
+      throw new BadRequestException('This offer is being updated by HR. Please wait for the new email.');
+    }
     if (u.offerLetter?.status !== OfferLetterStatus.SENT) {
       throw new BadRequestException('You have already responded to this offer');
+    }
+    if (this.offerExpired(u.offerLetter)) {
+      throw new GoneException('This offer has expired – the joining date has passed. Please contact HR.');
     }
     const accept = dto.accept === true;
     const reason = String(dto.reason || '').trim();

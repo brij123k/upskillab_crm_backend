@@ -788,9 +788,12 @@ export class PayrollService {
    * Called when HR approves an onboarding: saves the CTC as an approved
    * structure (replacing an earlier onboarding structure with the same date).
    */
-  async applyOnboardingCtc(employeeId: string, input: SalaryInputDto & { effectiveFrom?: string }, user: any) {
+  async applyOnboardingCtc(employeeId: string, input: SalaryInputDto & { effectiveFrom?: string; joiningDate?: string }, user: any) {
     const doc = await this.buildStructureDoc(input);
-    const effectiveFrom = this.dayStart(input.effectiveFrom);
+    // No date chosen: start on the joining date (today until it is known; it
+    // follows the joining date when the offer letter / joining sets it).
+    const fixed = !!input.effectiveFrom && /^\d{4}-\d{2}-\d{2}$/.test(input.effectiveFrom);
+    const effectiveFrom = this.dayStart(fixed ? input.effectiveFrom : input.joiningDate);
     const previous = await this.effectiveStructure(employeeId, new Date(effectiveFrom.getTime() - 1));
     await this.structureModel.updateMany(
       { companyId: PAYROLL_COMPANY_ID, employeeId: oid(employeeId), status: SalaryStructureStatus.APPROVED, effectiveFrom },
@@ -804,6 +807,7 @@ export class PayrollService {
       status: SalaryStructureStatus.APPROVED,
       source: 'onboarding',
       notes: 'Set at onboarding approval',
+      followsJoiningDate: !fixed,
       createdBy: this.actorId(user),
       approvedBy: this.actorId(user),
       approvedAt: now,

@@ -124,7 +124,7 @@ export class AnnouncementData {
         ],
       });
     }
-
+// 
     if (filters.audience) {
       query.audience = filters.audience;
     }

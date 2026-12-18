@@ -453,7 +453,9 @@ export class OnboardingLogic {
       { new: true },
     );
 
-    const structure = await this.payroll.applyOnboardingCtc(userId, salaryInput as any, actor);
+    // Blank "salary effective from" = the joining date (known, or set later).
+    const joiningDate = existing?.statutoryDetails?.dateOfJoining || (user as any).offerLetter?.joiningDate || undefined;
+    const structure = await this.payroll.applyOnboardingCtc(userId, { ...salaryInput, joiningDate } as any, actor);
 
     return {
       salaryStructureId: structure._id,

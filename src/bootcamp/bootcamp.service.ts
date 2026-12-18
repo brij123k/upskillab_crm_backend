@@ -1,15 +1,19 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, NotFoundException } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import { Model, Types } from "mongoose";
+import { User } from "src/schema/user.schema";
 import { LeadData } from "src/api/lead_management/lead/lead.data";
 import { LeadLogic } from "src/api/lead_management/lead/lead.logic";
 import { PaymentService } from "src/api/order_management/payment/payment.service";
 import { WhatsappService } from "src/api/whatsapp/whatsapp.service";
 import { EmailService } from "src/common/services/email.service";
-import { CreateBootcampRegistrationDto } from "src/dto/BootcampRegistration.dto";
+import { BootcampPaymentStatusDto, CreateBootcampRegistrationDto } from "src/dto/BootcampRegistration.dto";
 import { LeadStage } from "src/schema/lead_management/lead-stage.schema";
 import { Lead } from "src/schema/lead_management/lead.schema";
-LeadData
+
+/** Same admin role createBootcampLead() assigns new bootcamp leads to. */
+const BOOTCAMP_ADMIN_ROLE_ID = '696f88b60841bc5572ee2385';
+
 @Injectable()
 export class BootCampService {
     constructor(
@@ -24,6 +28,9 @@ export class BootCampService {
 
       @InjectModel(Lead.name)
       private readonly leadModel: Model<Lead>,
+
+      @InjectModel(User.name)
+      private readonly userModel: Model<User>,
     ) {}
 private formatPhoneNumber(phone: string): string {
   if (!phone) {
@@ -348,6 +355,48 @@ const html = `
 
   return results;
 }
+/**
+ * Called by the Upskillab backend after the student comes back from the bootcamp payment page.
+ * The Upskillab backend sends the WhatsApp / email itself (it knows the current bootcamp details),
+ * so this only moves the lead stage and writes the lead history.
+ */
+async updatePaymentStatus(dto: BootcampPaymentStatusDto) {
+  const lead: any = await this.leadData.getByLeadId(Number(dto.leadId));
+  if (!lead) throw new NotFoundException('Bootcamp lead not found');
+
+  const [registered, newLead, adminUser] = await Promise.all([
+    this.leadStageModel.findOne({ name: 'Bootcamp Registered' }).select('_id name').lean().exec(),
+    this.leadStageModel.findOne({ name: 'New Lead' }).select('_id name').lean().exec(),
+    this.userModel.findOne({ role: BOOTCAMP_ADMIN_ROLE_ID }).select('_id').lean().exec(),
+  ]);
+  if (!registered || !newLead || !adminUser) {
+    throw new NotFoundException('"Bootcamp Registered" / "New Lead" stage or admin user not found');
+  }
+
+  const currentStageId = String(lead.stageId?._id || lead.stageId || '');
+  const target = dto.status === 'paid' ? registered : newLead;
+
+  // a failed retry must never undo a successful payment
+  if (dto.status === 'failed' && currentStageId === String(registered._id)) {
+    return { success: true, message: 'Lead is already Bootcamp Registered – unchanged', stage: registered.name, leadId: lead.leadId };
+  }
+  if (currentStageId === String(target._id)) {
+    return { success: true, message: `Lead already in ${target.name}`, stage: target.name, leadId: lead.leadId };
+  }
+
+  const what = dto.bootcamp ? ` (${dto.bootcamp})` : '';
+  await this.leadLogic.changeStage(
+    String(lead._id),
+    {
+      stageId: String(target._id),
+      reason: dto.status === 'paid' ? `Bootcamp payment received${what}` : `Bootcamp payment failed${what}`,
+    },
+    { userId: String(adminUser._id) },
+  );
+
+  return { success: true, message: `Lead moved to ${target.name}`, stage: target.name, leadId: lead.leadId };
+}
+
 async register(dto: CreateBootcampRegistrationDto) {
   const lead = await this.leadLogic.createBootcampLead(dto);
 

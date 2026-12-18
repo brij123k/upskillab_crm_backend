@@ -9,11 +9,14 @@ import { WhatsappModule } from 'src/api/whatsapp/whatsapp.module';
 import { CommonModule } from 'src/common/services/common.module';
 import { Lead, LeadSchema } from 'src/schema/lead_management/lead.schema';
 import { LeadStage,LeadStageSchema } from 'src/schema/lead_management/lead-stage.schema';
+import { User, UserSchema } from 'src/schema/user.schema';
+import { BootcampApiKeyGuard } from './bootcamp-api-key.guard';
 @Module({
   imports: [
     MongooseModule.forFeature([
           { name: Lead.name, schema: LeadSchema },
           { name: LeadStage.name, schema: LeadStageSchema },
+          { name: User.name, schema: UserSchema },
         ]),
     LeadModule,
     PaymentModule,
@@ -22,6 +25,7 @@ import { LeadStage,LeadStageSchema } from 'src/schema/lead_management/lead-stage
   ],
   providers: [
     BootCampService,
+    BootcampApiKeyGuard,
   ],
   controllers: [
     BootcampController,

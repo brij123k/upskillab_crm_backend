@@ -109,6 +109,13 @@ export class SalaryStructure extends Document {
   @Prop()
   notes?: string;
 
+  /**
+   * Onboarding structure saved without an "effective from" date: it starts on
+   * the joining date, and moves with it when the joining date is set / changed.
+   */
+  @Prop({ default: false })
+  followsJoiningDate?: boolean;
+
   @Prop({ type: Types.ObjectId, ref: 'User' })
   createdBy?: Types.ObjectId;
 
