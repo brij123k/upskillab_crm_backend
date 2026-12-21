@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { ProfileData } from './profile.data';
 import { Types } from 'mongoose';
@@ -85,12 +86,41 @@ export class ProfileLogic {
 
   }
 
-  updateById(id: string, dto: any) {
+  async updateById(id: string, dto: any) {
+    if (dto?.reportingSeniorId) {
+      const current: any = await this.profileData.findById(id);
+      if (current?.userId) await this.assertNoReportingLoop(String(current.userId), dto.reportingSeniorId);
+    }
     return this.profileData.updateById(id, this.normalizeProfilePayload(dto));
   }
 
-  updateByUserId(userId: string, dto: any) {
+  async updateByUserId(userId: string, dto: any) {
+    if (dto?.reportingSeniorId) await this.assertNoReportingLoop(userId, dto.reportingSeniorId);
     return this.profileData.updateByUserId(userId, this.normalizeProfilePayload(dto));
+  }
+
+  /**
+   * A user cannot report to themselves or to anyone who (directly or further up)
+   * reports to them: that makes a loop (A -> B -> A), which hung the team lookups.
+   */
+  async assertNoReportingLoop(userId: string, seniorId: any) {
+    const me = String(userId || '');
+    let current = seniorId ? String(seniorId) : '';
+    if (!me || !current) return;
+    const visited = new Set<string>();
+    for (let depth = 0; current && depth < 50; depth++) {
+      if (current === me) {
+        throw new BadRequestException(
+          depth === 0
+            ? 'A user cannot report to themselves'
+            : 'This reporting senior reports (directly or further up) to this user. Pick someone above them in the chain.',
+        );
+      }
+      if (visited.has(current)) return; // an older loop higher up – not created by this change
+      visited.add(current);
+      const profile: any = await this.profileData.findByUserId(current);
+      current = profile?.reportingSeniorId ? String(profile.reportingSeniorId) : '';
+    }
   }
 
   deleteById(id: string) {

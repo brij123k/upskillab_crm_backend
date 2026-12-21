@@ -2,6 +2,7 @@ export enum NOTIFICATION_ENTITY {
   LEAD = 'LEAD',
   TASK = 'TASK',
   PAYMENT = 'PAYMENT',
+  ORDER = 'ORDER',
   USER = 'USER',
   LEAVE = 'LEAVE',
   SYSTEM = 'SYSTEM',

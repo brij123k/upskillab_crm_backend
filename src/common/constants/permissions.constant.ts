@@ -121,6 +121,8 @@ export const PERMISSIONS = {
       READ_ALL:'read_all',
       // Edit an approved order (restricted fields; gateway-linked data stays locked)
       UPDATE_APPROVED:'update_approved',
+      // Punch an order for another counsellor or in the company's name ("Punch this order for")
+      CREATE_FOR_OTHERS:'create_for_others',
     }
   },
   LOANPARTNER:{

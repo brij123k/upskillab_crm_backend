@@ -73,7 +73,7 @@ import {
   toDateKey,
 } from './order-financial.util';
 import { OrderInvoiceService } from '../invoice/order-invoice.service';
-import { OrderService } from '../order.service';
+import { OrderService, computeOrderFees } from '../order.service';
 import { PendingCreditService } from '../credits/pending-credit.service';
 import { PendingCreditNotificationService } from '../credits/pending-credit-notification.service';
 import { PaymentService } from '../payment/payment.service';
@@ -260,7 +260,16 @@ beforeAll(async () => {
       releaseUnauthorized: async () => ({ released: [], locked: [] }),
       syncContact: async () => undefined,
     } as any,
+    // Approval workflow / pending order tasks are not part of these tests.
+    { onSubmitted: async () => undefined, onManagerApproved: async () => undefined, onApproved: async () => undefined } as any,
+    { resolveForOrder: async () => undefined } as any,
   );
+  // Orders need a lead now (MOM 2026-12-19); these fixtures punch orders
+  // without one, so fall back to a placeholder lead id when none matches.
+  {
+    const realResolve = (orderService as any).resolveLeadId.bind(orderService);
+    (orderService as any).resolveLeadId = async (...args: any[]) => (await realResolve(...args)) ?? 999999;
+  }
   pendingCredits = new PendingCreditService(m.Order, userLogicStub);
   notificationCalls = [];
   notifications = new PendingCreditNotificationService(
@@ -766,7 +775,7 @@ describe('two-step approval (manager, then admin) and invoice email', () => {
     expect(sentEmails.map((e) => e.to).sort()).toEqual([order.email, 'sub-bda@example.com'].sort());
     const pdf: Buffer = sentEmails[0].attachments![0].content;
     expect(pdf.subarray(0, 5).toString()).toBe('%PDF-');
-    expect(sentEmails[0].attachments![0].filename).toMatch(/^Upskillab-Invoice-UPS-\d{6}-[0-9A-F]{6}\.pdf$/);
+    expect(sentEmails[0].attachments![0].filename).toMatch(/^Upskillab-(Fee-Receipt|Tax-Invoice)-\d+\.pdf$/);
 
     const stored: any = await m.Order.findById(id).lean();
     expect(stored.invoiceNumber).toMatch(/^UPS-/);
@@ -2278,12 +2287,29 @@ describe('registration orders become the admission in place', () => {
     await expect(
       orderService.update(id, { orderType: OrderType.ADMISSION, lumpsumPayments: [{ _id: entryId, amountReceived: 40000 }] }, bdUser()),
     ).rejects.toMatchObject({ response: { message: 'Invalid order financials' } });
+    // The registration amount is frozen while completing it as the admission – for an admin too.
+    const ADMIN_USER = { userId: ADMIN, roleName: 'Admin', permissions: fullPermissions };
+    await expect(
+      orderService.update(
+        id,
+        {
+          orderType: OrderType.ADMISSION,
+          lumpsumPayments: [{ _id: entryId, registrationAmount: 6000, amountReceived: 40000 }],
+          credits: [{ amount: 60000, dueDate: '2030-01-01', remarks: 'balance' }],
+        },
+        ADMIN_USER,
+      ),
+    ).rejects.toThrow('frozen once the registration is completed as the admission');
+    await expect(
+      orderService.update(id, { orderType: OrderType.ADMISSION, registrationAmount: 6000 }, ADMIN_USER),
+    ).rejects.toThrow('frozen');
     // …and works without record_payment (it completes the order like a create).
     const adm: any = await orderService.update(
       id,
       {
         orderType: OrderType.ADMISSION,
-        lumpsumPayments: [{ _id: entryId, amountReceived: 40000 }],
+        // admission money on another day and by another mode than the registration
+        lumpsumPayments: [{ _id: entryId, amountReceived: 40000, paymentDate: '2025-07-01T06:00:00.000Z', paymentMode: 'Cash' }],
         credits: [{ amount: 60000, dueDate: '2030-01-01', remarks: 'balance' }],
       },
       bdUser(),
@@ -2293,6 +2319,15 @@ describe('registration orders become the admission in place', () => {
     expect(adm.registrationAmount).toBe(5000); // history kept
     expect(new Date(adm.registrationDate).toISOString()).toBe('2025-06-10T06:00:00.000Z');
     expect(adm.lumpsumPayments[0]).toMatchObject({ registrationAmount: 5000, amountReceived: 40000 });
+    // Registration payment kept frozen; admission payment stored with its own date / mode.
+    expect(adm.lumpsumPayments[0]).toMatchObject({ registrationPaymentMode: 'UPI', paymentMode: 'Cash' });
+    expect(new Date(adm.lumpsumPayments[0].registrationPaymentDate).toISOString()).toBe('2025-06-10T06:00:00.000Z');
+    expect(new Date(adm.lumpsumPayments[0].paymentDate).toISOString()).toBe('2025-07-01T06:00:00.000Z');
+    expect(adm.registrationPaymentMode).toBe('UPI');
+    expect(adm.admissionPaymentMode).toBe('Cash');
+    expect(new Date(adm.admissionPaymentDate).toISOString()).toBe('2025-07-01T06:00:00.000Z');
+    const receiptDates = adm.lumpsumPayments[0].receipts.map((r: any) => new Date(r.receivedAt).toISOString());
+    expect(receiptDates).toEqual(['2025-06-10T06:00:00.000Z', '2025-07-01T06:00:00.000Z']);
     expect(adm.paymentSummary.coverageStatus).toBe('BALANCED');
     // The admission is approved again; the registration's approvals are kept.
     expect(adm.Approved).toBe(false);
@@ -2301,10 +2336,17 @@ describe('registration orders become the admission in place', () => {
     expect(adm.financialAuditLog.map((a: any) => a.action)).toEqual(
       expect.arrayContaining(['ORDER_REGISTRATION_CREATED', 'ORDER_CONVERTED_TO_ADMISSION']),
     );
-    expect(leadHistoryCalls.at(-1)).toMatchObject({ actionType: 'order_log', changes: { event: 'converted', orderType: 'Admission' } });
+    expect(leadHistoryCalls.at(-1)).toMatchObject({
+      actionType: 'order_log',
+      changes: { event: 'converted', orderType: 'Admission', title: 'Order punched – Admission Done (registration completed)', admissionPaymentMode: 'Cash' },
+    });
 
     // Cannot go back.
     await expect(orderService.update(id, { orderType: OrderType.REGISTRATION }, bdUser())).rejects.toThrow('cannot be changed back');
+    // Still frozen on the admission afterwards, admin included (registration payment cannot be removed either).
+    await expect(
+      orderService.updateFinancials(id, { lumpsumPayments: [{ _id: entryId, registrationAmount: 7000 }] }, ADMIN_USER),
+    ).rejects.toThrow('locked once punched');
     // Now it can be approved.
     const approved: any = await orderService.approveOrder(id, ADMIN);
     expect(approved.Approved).toBe(true);
@@ -2342,8 +2384,9 @@ describe('registration orders become the admission in place', () => {
     const a1 = await mk({ orderDate: day('2025-03-10'), lumpsumPayments: [{ registrationAmount: 30000, amountReceived: 30000 }], credits: [{ amount: 70000, dueDate: '2030-01-01', remarks: 'x' }] });
     const a2 = await mk({ orderDate: day('2025-03-12'), lumpsumPayments: [{ registrationAmount: 50000, amountReceived: 50000 }], credits: [{ amount: 50000, dueDate: '2030-01-01', remarks: 'x' }] });
     await m.Order.updateMany({ _id: { $in: [a1._id, a2._id] } }, { $set: { admissionDate: day('2025-03-12') } });
-    // Not approved: never in the report.
+    // Not approved: booked (MOM 2026-12-19) and its money is "Realised (Pending Approval)".
     const notApproved = await mk({ orderDate: day('2025-03-14'), lumpsumPayments: [{ registrationAmount: 40000, amountReceived: 40000 }], credits: [{ amount: 60000, dueDate: '2030-01-01', remarks: 'x' }] });
+    await m.Order.updateOne({ _id: notApproved._id }, { $set: { admissionDate: day('2025-03-14') } });
     // Registered (2nd) and admitted (15th) in March: only an admission.
     const sameMonth = await mk({ orderDate: day('2025-03-02'), lumpsumPayments: [{ registrationAmount: 10000, amountReceived: 10000, paymentDate: '2025-03-02' }], credits: [{ amount: 90000, dueDate: '2030-01-01', remarks: 'x' }] });
     await m.Order.updateOne({ _id: sameMonth._id }, { $set: { registrationDate: day('2025-03-02'), registrationAmount: 10000, admissionDate: day('2025-03-15'), registrationApproval: { approved: true } } });
@@ -2366,36 +2409,7 @@ describe('registration orders become the admission in place', () => {
       getUsersUnder: async (u: any) => (String(u?.userId) === SENIOR.toString() ? [{ _id: REPORT_BD }] : []),
       getDirectUsersUnder: async (u: any) => (String(u?.userId) === SENIOR.toString() ? [{ _id: REPORT_BD }] : []),
     };
-    // Registration / Adm Done come from lead stage moves (Leads section).
-    const OTHER_USER = new Types.ObjectId();
-    const REG_ID = new Types.ObjectId();
-    const ADM_ID = new Types.ObjectId();
-    const leadIds = Array.from({ length: 7 }, () => new Types.ObjectId());
-    const [L1, L2, L3, L4, L5, L6, L7] = leadIds;
-    await m.Lead.collection.insertMany(
-      leadIds.map((_id, i) => ({ _id, leadId: 7730001 + i, name: `Report Lead ${i + 1}`, phone: `97000000${i}`, source: 'manual', stageId: REG_ID, isActive: true })),
-    );
-    const move = (leadId: any, stage: 'Registration Done' | 'Admission Done', on: string, userId: any = REPORT_BD) => ({
-      leadId,
-      stageId: stage === 'Registration Done' ? REG_ID : ADM_ID,
-      stageName: stage,
-      userId,
-      changedAt: day(on),
-    });
-    await m.LeadStageHistory.collection.insertMany([
-      move(L1, 'Registration Done', '2025-03-05'), // registration
-      move(L2, 'Registration Done', '2025-03-02'), // registered + admitted in March: admission only
-      move(L2, 'Admission Done', '2025-03-15'),
-      move(L3, 'Registration Done', '2025-02-10'), // February registration, March admission
-      move(L3, 'Admission Done', '2025-03-20'),
-      move(L4, 'Admission Done', '2025-02-20'), // February admission: not March
-      move(L5, 'Registration Done', '2025-03-06'), // moved twice: counted once
-      move(L5, 'Registration Done', '2025-03-07'),
-      move(L6, 'Registration Done', '2025-03-08', OTHER_USER), // someone else's
-      move(L7, 'Registration Done', '2025-03-09'), // admitted in April: still a March registration
-      move(L7, 'Admission Done', '2025-04-02'),
-    ]);
-
+    // Reg / Adm are counted from the orders themselves (rebuild 2026-12-20).
     const svc = new OrderTargetReportService(m.Order, TargetModel as any, ProfileModel as any, m.User, m.Role, reportLogic, m.LeadStageHistory, m.Lead, m.LeadStage);
     // Level 1 (BDA), own numbers.
     const out: any = await svc.report({ month: '2025-03', level: 91 }, adminUser);
@@ -2403,13 +2417,16 @@ describe('registration orders become the admission in place', () => {
     expect(row).toMatchObject({
       teamName: 'Team Dharam',
       roleName: 'Report BDA',
-      registrations: 3, // L1, L5, L7 (leads)
-      admissions: 2, // L2, L3 (leads)
+      registrations: 1, // the open registration order
+      admissions: 5, // a1, a2, notApproved, sameMonth, febReg (approved + unapproved)
       target: 300000,
-      booked: 400000, // a1 + a2 + sameMonth + the open registration (full fee); febReg was booked in February
+      booked: 500000, // a1 + a2 + sameMonth + notApproved + the open registration (full fee); febReg was booked in February
+      pendingRealised: 40000, // notApproved
+      subvention: 0,
+      netRealised: 104500,
       // 30k + 50k + 10k (same month) + 0 (Feb registration money) + 5k registration + 9.5k Feb admission
       realised: 104500,
-      unrealised: 385000, // 290k on admissions + 95k due on the registration
+      unrealised: 445000, // 290k on admissions + 60k on notApproved + 95k due on the registration
       regRevenue: 5000, // part of realised
       lastMonthRealised: 9500, // part of realised
       achievementPct: 34.83,
@@ -2424,15 +2441,14 @@ describe('registration orders become the admission in place', () => {
     const det: any = await svc.details({ month: '2025-03', level: 91, userId: counsellor }, adminUser);
     const kinds = (k: string) => det.orders.filter((o: any) => o.kind === k).map((o: any) => o.orderId).sort();
     expect(kinds('registration')).toEqual([String(reg._id)]);
-    expect(kinds('admission')).toEqual([a1._id, a2._id, sameMonth._id, febReg._id].map(String).sort());
+    expect(kinds('admission')).toEqual([a1._id, a2._id, sameMonth._id, febReg._id, notApproved._id].map(String).sort());
+    expect(det.orders.find((o: any) => o.orderId === String(notApproved._id))).toMatchObject({ approved: false, pendingRealised: 40000, realised: 0, booked: 100000 });
     expect(kinds('lastMonth')).toEqual([String(feb._id)]);
     expect(det.orders.find((o: any) => o.orderId === String(febReg._id))).toMatchObject({ receivedBefore: 20000, realised: 0, unrealised: 80000, booked: 0 });
     expect(det.orders.find((o: any) => o.orderId === String(reg._id))).toMatchObject({ kind: 'registration', booked: 100000, realised: 5000, unrealised: 95000 });
-    expect(det.summary).toMatchObject({ realised: 104500, admissionRealised: 90000, regRevenue: 5000, lastMonthRealised: 9500, registrations: 3, admissions: 2, achievementPct: 34.83, target: 300000 });
-    const leadsOf = (k: string) => det.leads.filter((l: any) => l.kind === k).map((l: any) => l.leadId).sort();
-    expect(leadsOf('registration')).toEqual([7730001, 7730005, 7730007]);
-    expect(leadsOf('admission')).toEqual([7730002, 7730003]);
-    expect(det.leads[0]).toMatchObject({ movedBy: 'Tanu', name: expect.any(String) });
+    expect(det.summary).toMatchObject({ realised: 104500, admissionRealised: 90000, regRevenue: 5000, lastMonthRealised: 9500, registrations: 1, admissions: 5, achievementPct: 34.83, target: 300000 });
+    expect(det.leads).toEqual([]);
+    expect(det.orders.find((o: any) => o.orderId === String(a1._id))).toMatchObject({ orderDate: expect.any(Date), approvalStatus: expect.any(String) });
     expect(det.orders.find((o: any) => o.orderId === String(feb._id))).toMatchObject({ kind: 'lastMonth', realised: 9500 });
 
     // Senior's level with Team: the senior's row combines the team (targets too).
@@ -2442,9 +2458,9 @@ describe('registration orders become the admission in place', () => {
       teamSize: 1,
       members: 2,
       target: 400000,
-      booked: 400000,
+      booked: 500000, // includes the not-approved order (MOM 2026-12-19)
       realised: 104500,
-      admissions: 2,
+      admissions: 5,
       achievementPct: 26.13,
     });
     // Expanding the senior lists the direct team with the same columns.
@@ -2452,9 +2468,89 @@ describe('registration orders become the admission in place', () => {
     expect(expanded.rows.map((r: any) => r.userId)).toEqual([counsellor]);
     expect(expanded.rows[0]).toMatchObject({ target: 300000, realised: 104500 });
 
+    // Loan with subvention (April): ₹30,000 loan, ₹27,000 disbursed → ₹3,000 subvention.
+    // Realised counts the loan at 30k, Net Realised at 27k, and the 3k is not unrealised.
+    const loanOrder = await mk({
+      orderDate: day('2025-04-02'),
+      lumpsumPayments: [{ registrationAmount: 10000, amountReceived: 10000, paymentDate: '2025-04-02' }],
+      loans: [{ loanPartner: LOAN_PARTNER, loanAmount: 30000 }],
+      credits: [{ amount: 60000, dueDate: '2030-01-01', remarks: 'x' }],
+    });
+    await m.Order.updateOne(
+      { _id: loanOrder._id },
+      { $set: { Approved: true, admissionDate: day('2025-04-02'), 'loans.0.disbursementAmount': 27000, 'loans.0.disbursementDate': day('2025-04-05'), 'loans.0.disbursementStatus': 'Disbursed' } },
+    );
+    const apr: any = await svc.details({ month: '2025-04', level: 91, userId: counsellor }, adminUser);
+    expect(apr.orders.find((o: any) => o.orderId === String(loanOrder._id))).toMatchObject({
+      kind: 'admission',
+      realised: 40000,
+      subvention: 3000,
+      netRealised: 37000,
+      unrealised: 60000,
+      sources: { lumpsum: 10000, loan: 30000, subscription: 0, credit: 0 },
+    });
+    expect(apr.summary).toMatchObject({ admissions: 1, realised: 40000, subvention: 3000, netRealised: 37000, realisedSources: { lumpsum: 10000, loan: 30000, subscription: 0, credit: 0 } });
+    expect(det.summary.realisedSources).toEqual({ lumpsum: 104500, loan: 0, subscription: 0, credit: 0 });
+
     await m.User.collection.deleteMany({ _id: { $in: [SENIOR, REPORT_BD] } });
-    await m.Lead.collection.deleteMany({ _id: { $in: leadIds } });
-    await m.LeadStageHistory.collection.deleteMany({ leadId: { $in: leadIds } });
     await m.Role.collection.deleteMany({ _id: { $in: [BDA_ROLE, LEAD_ROLE] } });
+  });
+});
+
+describe('loan dates (disbursement between loan date and first EMI)', () => {
+  const check = (loans: any[], orderDate = '2026-12-01', saved: any[] = []) => () =>
+    (orderService as any).assertLoanDates(loans, orderDate, saved);
+  const loan = (o: any) => ({ loanDate: '2026-12-01', firstEmiDate: '2027-01-05', ...o });
+
+  it('accepts disbursement on the loan date', () => {
+    expect(check([loan({ disbursementDate: '2026-12-01' })])).not.toThrow();
+  });
+  it('accepts disbursement between loan date and EMI', () => {
+    expect(check([loan({ disbursementDate: '2026-12-20' })])).not.toThrow();
+  });
+  it('rejects disbursement before the loan date', () => {
+    expect(check([loan({ disbursementDate: '2026-11-30' })])).toThrow(/cannot be before the loan date/);
+  });
+  it('rejects disbursement on the first EMI date', () => {
+    expect(check([loan({ disbursementDate: '2027-01-05' })])).toThrow(/must be before the first EMI date/);
+  });
+  it('rejects disbursement after the first EMI date', () => {
+    expect(check([loan({ disbursementDate: '2027-02-01' })])).toThrow(/must be before the first EMI date/);
+  });
+  it('merges a partial edit with the saved loan', () => {
+    const saved = [{ _id: 'L1', ...loan({ disbursementDate: '2026-12-10' }) }];
+    expect(check([{ _id: 'L1', disbursementDate: '2027-01-10' }], '2026-12-01', saved)).toThrow(/before the first EMI/);
+  });
+  it('does not re-check a saved loan whose dates did not change', () => {
+    const saved = [{ _id: 'L1', loanDate: '2026-12-01', firstEmiDate: '2027-01-05', disbursementDate: '2027-02-01' }];
+    expect(check([{ _id: 'L1', remarks: 'x', disbursementDate: '2027-02-01' }], '2026-12-01', saved)).not.toThrow();
+  });
+  it('still checks the EMI date against the order date', () => {
+    expect(check([loan({ firstEmiDate: '2026-11-20', loanDate: '2026-11-01' })])).toThrow(/order date/);
+  });
+});
+
+describe('GST as a percentage (default 18%)', () => {
+  it('defaults to 18% of the fee after discount', () => {
+    const f = computeOrderFees({ totalFee: 50000, discount: 1000, GSTEnabled: true });
+    expect(f).toMatchObject({ base: 49000, gstPercentage: 18, gst: 8820, finalFee: 57820 });
+  });
+  it('uses the percentage sent and ignores a stale amount', () => {
+    const f = computeOrderFees({ totalFee: 10000, discount: 0, GSTEnabled: true, GSTPercentage: 5, GSTAmount: 999 });
+    expect(f).toMatchObject({ gstPercentage: 5, gst: 500, finalFee: 10500 });
+  });
+  it('keeps an old client amount and derives its rate', () => {
+    const f = computeOrderFees({ totalFee: 10000, discount: 0, GSTEnabled: true, GSTAmount: 1800 });
+    expect(f).toMatchObject({ gstPercentage: 18, gst: 1800, finalFee: 11800 });
+  });
+  it('no GST when disabled', () => {
+    const f = computeOrderFees({ totalFee: 10000, discount: 0, GSTEnabled: false, GSTPercentage: 18 });
+    expect(f).toMatchObject({ gst: 0, gstPercentage: 0, finalFee: 10000 });
+  });
+  it('rejects a percentage over 100', () => {
+    expect(() => computeOrderFees({ totalFee: 10000, GSTEnabled: true, GSTPercentage: 120 })).toThrow(/between 0 and 100/);
+  });
+  it('accepts the GST-inclusive final fee from the form', () => {
+    expect(() => computeOrderFees({ totalFee: 10000, GSTEnabled: true, GSTPercentage: 18, finalFee: 11800 })).not.toThrow();
   });
 });

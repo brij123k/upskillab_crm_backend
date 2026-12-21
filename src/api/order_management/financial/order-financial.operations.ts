@@ -199,6 +199,15 @@ export function applyFinancialPatch(
     (input) => normalizeLumpsumInput(input, ctx),
     (existing, input, label) => {
       const received = toMoney(existing.amountReceived);
+      // Registration entry: the registration's own date / mode / reference are kept
+      // frozen (first time it is touched); the entry's date / mode can then change
+      // for the admission money (another day / mode). Only the amount stays frozen.
+      const isRegistrationEntry = toMoney(existing.registrationAmount) > 0;
+      if (isRegistrationEntry && !existing.registrationPaymentDate) {
+        existing.registrationPaymentDate = existing.paymentDate;
+        existing.registrationPaymentMode = existing.paymentMode;
+        existing.registrationTransactionId = existing.transactionId;
+      }
 
       // registrationAmount is a record of what was paid at registration; it
       // moves no money. amountReceived is the money received on the entry
@@ -254,9 +263,12 @@ export function applyFinancialPatch(
       ];
       for (const [fieldName, equals] of lockedWhenReceived) {
         if (!provided(input, fieldName)) continue;
+        // Registration entry: its registration date / mode are kept in the frozen
+        // copy above, so the entry's date / mode / reference stay editable.
         if (
           received > 0 &&
           !ctx.canRevertPayments &&
+          !isRegistrationEntry &&
           !equals(existing[fieldName], input[fieldName])
         ) {
           if (fieldName === 'transactionId' && !existing.transactionId) {

@@ -20,6 +20,7 @@ import { Role, RoleSchema } from 'src/schema/role.schema';
 import { MaskSetting,MaskSettingSchema } from 'src/schema/mask.schema';
 import { LeadStageHistoryModule } from '../LeadStageHistory/LeadStageHistory.module';
 import { Order, OrderSchema } from 'src/schema/order_Management/order.schema';
+import { PendingOrderTaskModule } from 'src/api/order_management/pending-tasks/pending-order-task.module';
 @Module({
   imports: [
     MongooseModule.forFeature([
@@ -40,6 +41,7 @@ import { Order, OrderSchema } from 'src/schema/order_Management/order.schema';
     LeadScheduleModule,
     UserActivityModule,
     LeadStageHistoryModule,
+    PendingOrderTaskModule,
   ],
   controllers: [LeadController],
   providers: [LeadLogic, LeadData],

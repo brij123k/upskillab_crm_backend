@@ -11,7 +11,9 @@ import { RazorpaySubscriptionService } from './razorpay/razorpay-subscription.se
 import { OrderInvoiceService } from './invoice/order-invoice.service';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
-import { Order, OrderStatus, OrderType } from 'src/schema/order_Management/order.schema';
+import { Order, OrderApprovalStatus, OrderPunchedFor, OrderStatus, OrderType, deriveApprovalStatus } from 'src/schema/order_Management/order.schema';
+import { OrderApprovalService } from './approval/order-approval.service';
+import { PendingOrderTaskService } from './pending-tasks/pending-order-task.service';
 import { LeadHistoryLogic } from '../lead_management/lead-history/lead-history.logic';
 import { LeadActionType } from 'src/schema/lead_management/lead-history.schema';
 import { CreateOrderDto, UpdateOrderDto } from 'src/dto/order_management/create-order.dto';
@@ -60,7 +62,118 @@ const ORDER_PAYMENT_INPUT_KEYS = [
 ];
 
 /** Order stage fields set only by the service (never copied from the request). */
-const ORDER_STAGE_KEYS = ['orderType', 'registrationAmount', 'registrationDate', 'admissionDate', 'leadId'];
+const ORDER_STAGE_KEYS = [
+  'orderType',
+  'registrationAmount',
+  'registrationDate',
+  'registrationPaymentMode',
+  'admissionDate',
+  'admissionPaymentDate',
+  'admissionPaymentMode',
+  'leadId',
+];
+
+/** Approval / ownership fields set only by the service. */
+const ORDER_WORKFLOW_KEYS = [
+  'approvalStatus',
+  'approvalRemarks',
+  'approvalHistory',
+  'createdBy',
+  'createdByName',
+  'punchedFor',
+  'receiptNo',
+  'managerApproved',
+  'managerApprovedBy',
+  'managerApprovedAt',
+  'approvedAt',
+  'registrationApproval',
+  'invoiceNumber',
+  'invoiceSentAt',
+  'lms',
+];
+
+const COMPANY_COUNSELLOR_NAME = 'Upskillab (Company)';
+
+/** Day number (yyyymmdd in India time) for date-only comparisons. */
+const dayKey = (v: any): number | null => {
+  if (!v) return null;
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return null;
+  const s = d.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  return Number(s.replace(/-/g, ''));
+};
+/** Lead history titles of order events. */
+const ORDER_EVENT_TITLE: Record<string, string> = {
+  registration: 'Order punched – Registration Done',
+  admission: 'Order punched – Admission Done',
+  converted: 'Order punched – Admission Done (registration completed)',
+  updated: 'Order updated',
+};
+
+const cleanMode = (v: any): string | undefined => {
+  const s = typeof v === 'string' ? v.trim() : '';
+  return s || undefined;
+};
+
+const showDay = (v: any) =>
+  new Date(v).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
+
+/**
+ * Final fee is always worked out on the server (MOM: the amount must not change
+ * between the form and the saved order): totalFee - discount (+ GST when enabled).
+ * The finalFee sent by the form must match it (with or without the GST part,
+ * for older clients) or the order is refused.
+ */
+export const DEFAULT_GST_PERCENTAGE = 18;
+
+/**
+ * Final fee is always worked out on the server: (totalFee - discount) + GST.
+ * GST is entered as a percentage (default 18%); the amount is calculated here
+ * and both are stored. An old client that sends only GSTAmount keeps that amount
+ * (its percentage is derived from it).
+ */
+export function computeOrderFees(dto: {
+  totalFee?: any;
+  discount?: any;
+  GSTEnabled?: any;
+  GSTAmount?: any;
+  GSTPercentage?: any;
+  finalFee?: any;
+}) {
+  const totalFee = toMoney(dto.totalFee);
+  const discount = toMoney(dto.discount);
+  if (!(totalFee > 0)) throw new BadRequestException('Total fee must be greater than 0');
+  if (discount < 0) throw new BadRequestException('Discount cannot be negative');
+  if (discount - totalFee > 0.009) throw new BadRequestException('Discount cannot be more than the total fee');
+  const base = toMoney(totalFee - discount);
+  let gst = 0;
+  let gstPercentage = 0;
+  if (dto.GSTEnabled) {
+    const pctSent = dto.GSTPercentage !== undefined && dto.GSTPercentage !== null && dto.GSTPercentage !== '';
+    const amountSent = dto.GSTAmount !== undefined && dto.GSTAmount !== null && dto.GSTAmount !== '';
+    if (pctSent || !amountSent) {
+      gstPercentage = pctSent ? Number(dto.GSTPercentage) : DEFAULT_GST_PERCENTAGE;
+      if (!Number.isFinite(gstPercentage) || gstPercentage < 0 || gstPercentage > 100) {
+        throw new BadRequestException('GST percentage must be between 0 and 100');
+      }
+      gst = toMoney((base * gstPercentage) / 100);
+    } else {
+      gst = toMoney(dto.GSTAmount);
+      if (gst < 0) throw new BadRequestException('GST amount cannot be negative');
+      gstPercentage = base > 0 ? Math.round((gst / base) * 10000) / 100 : 0;
+    }
+  }
+  const finalFee = toMoney(base + gst);
+  if (dto.finalFee !== undefined && dto.finalFee !== null && dto.finalFee !== '') {
+    const sent = toMoney(dto.finalFee);
+    if (Math.abs(sent - finalFee) > 1 && Math.abs(sent - base) > 1) {
+      throw new BadRequestException(
+        `Final fee mismatch: total fee ${totalFee} - discount ${discount}${gst ? ` + GST ${gstPercentage}% (${gst})` : ''} = ${finalFee}, but ${sent} was sent. Please refresh the form and try again.`,
+      );
+    }
+  }
+  return { totalFee, discount, base, gst, gstPercentage, finalFee };
+}
 
 @Injectable()
 export class OrderService {
@@ -84,7 +197,139 @@ export class OrderService {
     private readonly invoiceService: OrderInvoiceService,
     private readonly leadHistoryLogic: LeadHistoryLogic,
     private readonly razorpay: RazorpaySubscriptionService,
+    private readonly approvals: OrderApprovalService,
+    private readonly pendingTasks: PendingOrderTaskService,
   ) { }
+
+  /**
+   * EMI dates cannot be before the order date or the loan date (MOM point 8).
+   */
+  /**
+   * Loan dates (MOM 2026-12-19 + 2026-12-20):
+   *  - first EMI date: not before the order date or the loan date;
+   *  - disbursement date: on / after the loan date and before the first EMI date.
+   * Edits send only changed fields, so each loan is merged with the saved one
+   * (by _id). A saved loan is checked only when one of its dates changes, so an
+   * old order with odd dates can still be edited otherwise.
+   */
+  private assertLoanDates(loans: any[] | undefined, orderDate: any, savedLoans: any[] = []) {
+    if (!Array.isArray(loans)) return;
+    const orderDay = dayKey(orderDate || new Date());
+    const saved = new Map((savedLoans || []).map((l: any) => [String(l?._id), l]));
+    const DATE_KEYS = ['loanDate', 'firstEmiDate', 'disbursementDate'];
+    loans.forEach((input: any, i: number) => {
+      if (!input) return;
+      const before: any = input._id ? saved.get(String(input._id)) : undefined;
+      if (before) {
+        const changed = DATE_KEYS.some(
+          (k) => Object.prototype.hasOwnProperty.call(input, k) && dayKey(input[k]) !== dayKey(before[k]),
+        );
+        if (!changed) return;
+      }
+      const l = { ...(before || {}), ...input };
+      if (l.disbursementStatus === 'Cancelled') return;
+      const label = loans.length > 1 ? `Loan #${i + 1}` : 'Loan';
+      const emi = dayKey(l.firstEmiDate);
+      const loanDay = dayKey(l.loanDate);
+      const disb = dayKey(l.disbursementDate);
+      if (emi !== null && orderDay !== null && emi < orderDay) {
+        throw new BadRequestException(`${label}: the first EMI date (${showDay(l.firstEmiDate)}) cannot be before the order date (${showDay(orderDate || new Date())})`);
+      }
+      if (emi !== null && loanDay !== null && emi < loanDay) {
+        throw new BadRequestException(`${label}: the first EMI date (${showDay(l.firstEmiDate)}) cannot be before the loan date (${showDay(l.loanDate)})`);
+      }
+      if (disb !== null && loanDay !== null && disb < loanDay) {
+        throw new BadRequestException(`${label}: the disbursement date (${showDay(l.disbursementDate)}) cannot be before the loan date (${showDay(l.loanDate)})`);
+      }
+      if (disb !== null && emi !== null && disb >= emi) {
+        throw new BadRequestException(`${label}: the disbursement date (${showDay(l.disbursementDate)}) must be before the first EMI date (${showDay(l.firstEmiDate)})`);
+      }
+    });
+  }
+
+  /**
+   * Who the order is credited to (MOM point 6). A manager (anyone with people
+   * under them) may punch for a subordinate or for the company.
+   */
+  /**
+   * The registration part of an order is frozen for everyone (admins too) once it
+   * becomes the admission: while converting it, and on every later edit.
+   */
+  private isRegistrationFrozenForAll(existing: any, nextOrderType?: any): boolean {
+    if (!(toMoney(existing?.registrationAmount) > 0)) return false;
+    const wasRegistration = existing?.orderType === OrderType.REGISTRATION;
+    const becomesAdmission = nextOrderType === OrderType.ADMISSION;
+    return (wasRegistration && becomesAdmission) || existing?.orderType === OrderType.ADMISSION;
+  }
+
+  /** Date / mode of the money paid at admission: the first lumpsum that received money. */
+  private admissionPaymentOf(lumpsums: any[], orderDate?: any): { admissionPaymentDate?: Date; admissionPaymentMode?: string } {
+    const paid = (lumpsums || []).find((e: any) => toMoney(e?.amountReceived) > 0);
+    if (!paid) return {};
+    return {
+      admissionPaymentDate: paid.paymentDate ? new Date(paid.paymentDate) : orderDate ? new Date(orderDate) : new Date(),
+      admissionPaymentMode: cleanMode(paid.paymentMode),
+    };
+  }
+
+  /** "Punch this order for" someone else / the company: admin or orders:create_for_others only. */
+  private canPunchForOthers(user: any): boolean {
+    return (
+      isAdminUser(user) ||
+      !!user?.isSuperAdmin ||
+      hasPermission(user, PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.CREATE_FOR_OTHERS)
+    );
+  }
+
+  private async resolveOrderOwner(dto: any, creator: any, actor?: any) {
+    const creatorId = String(creator._id);
+    const punchedFor: OrderPunchedFor =
+      dto?.punchedFor === OrderPunchedFor.SUBORDINATE
+        ? OrderPunchedFor.SUBORDINATE
+        : dto?.punchedFor === OrderPunchedFor.COMPANY
+          ? OrderPunchedFor.COMPANY
+          : OrderPunchedFor.SELF;
+    if (punchedFor === OrderPunchedFor.SELF) {
+      return { counsellorId: creatorId, counsellorName: creator.name, punchedFor };
+    }
+    if (!this.canPunchForOthers(actor)) {
+      throw new ForbiddenException(
+        'You do not have permission to punch orders for others. Ask an admin for "Punch Orders for Others".',
+      );
+    }
+    if (punchedFor === OrderPunchedFor.COMPANY) {
+      return { counsellorId: creatorId, counsellorName: COMPANY_COUNSELLOR_NAME, punchedFor };
+    }
+    const subId = String(dto?.counsellorId || '');
+    if (!Types.ObjectId.isValid(subId) || subId === creatorId) {
+      throw new BadRequestException('Select the team member this order is for');
+    }
+    const sub: any = await this.userModel.findById(subId).select('name status isBlocked').lean();
+    if (!sub) throw new BadRequestException('Selected counsellor not found');
+    if (sub.isBlocked || !['active', 'probation'].includes(String(sub.status || ''))) {
+      throw new BadRequestException(`${sub.name || 'This user'} is not active, so an order cannot be punched for them`);
+    }
+    return { counsellorId: subId, counsellorName: sub.name, punchedFor };
+  }
+
+  /** "Punch this order for" options of the create form (admin / orders:create_for_others only). */
+  async punchOptions(user: any) {
+    const me = String(user?.userId || '');
+    if (!this.canPunchForOthers(user)) {
+      return { canPunchForOthers: false, companyName: COMPANY_COUNSELLOR_NAME, members: [] };
+    }
+    const users: any[] = await this.userModel
+      .find({ status: { $in: ['active', 'probation'] }, isBlocked: { $ne: true } })
+      .select('_id name email employeeId')
+      .sort({ name: 1 })
+      .lean();
+    const members = users.filter((u) => String(u._id) !== me);
+    return {
+      canPunchForOthers: true,
+      companyName: COMPANY_COUNSELLOR_NAME,
+      members: members.map((u) => ({ _id: String(u._id), name: u.name, email: u.email, employeeId: u.employeeId })),
+    };
+  }
 
   private resolveLevel(level: any): number | null {
     if (level === undefined || level === null || String(level).trim() === '') {
@@ -472,22 +717,33 @@ export class OrderService {
     }
   }
 
-  async createOrder(dto: CreateOrderDto, userId: string) {
+  async createOrder(dto: CreateOrderDto, userId: string, actor?: any) {
     try {
-      const user = await this.userLogic.findById(userId);
+      const user: any = await this.userLogic.findById(userId);
       if (!user) throw new BadRequestException('Invalid counsellorId');
+      for (const [key, label] of [['address', 'Address'], ['city', 'City'], ['state', 'State']] as const) {
+        if (!String((dto as any)[key] || '').trim()) throw new BadRequestException(`${label} is required`);
+      }
+      if (!dto.courseVertical || !Types.ObjectId.isValid(String(dto.courseVertical))) {
+        throw new BadRequestException('Pool (course vertical) is required');
+      }
       const pool = await this.poolModel.findById(dto.courseVertical);
-      if (!pool) throw new BadRequestException('Invalid pool');
-      let finalFee:number
-      if(dto.finalFee && dto.finalFee > 0){
-        finalFee = dto.finalFee
-      }else{
-        finalFee = dto.totalFee - (dto.discount || 0);
+      if (!pool) throw new BadRequestException('Selected pool (course vertical) was not found');
+      // Server-side fee (GST was added twice before: the form already sends it in finalFee).
+      const fees = computeOrderFees(dto);
+      const finalFee = fees.finalFee;
+      // Revenue share is on the fee without GST.
+      const countedRevenue = toMoney((Number(pool.revenue_percentage) || 0) * fees.base / 100);
+
+      // An order is always punched against an existing lead (MOM point 12).
+      const leadIdEarly = await this.resolveLeadId(dto.leadId, dto.mobile, dto.email);
+      if (!leadIdEarly) {
+        throw new BadRequestException(
+          'No lead found for this student. Create the lead first (or select it in the form) – orders cannot be punched without a lead.',
+        );
       }
-      const countedRevenue = Number(pool.revenue_percentage) * finalFee / 100;
-      if (dto.GSTEnabled) {
-        finalFee += dto.GSTAmount;
-      }
+      if (dto.orderType !== OrderType.REGISTRATION) this.assertLoanDates((dto as any).loans, dto.orderDate);
+      const owner = await this.resolveOrderOwner(dto, user, actor);
 
       // Registration: only the registration amount is taken now. It is kept as
       // one lumpsum entry (registrationAmount) and the order is not balanced yet.
@@ -533,10 +789,19 @@ export class OrderService {
         !isRegistration,
       );
 
-      const leadId = await this.resolveLeadId(dto.leadId, dto.mobile, dto.email);
+      const leadId = leadIdEarly;
 
-      const base: Record<string, any> = { ...dto };
-      for (const key of [...ORDER_PAYMENT_INPUT_KEYS, ...PROTECTED_ORDER_KEYS, ...ORDER_STAGE_KEYS]) {
+      const base: Record<string, any> = {
+        ...dto,
+        address: String(dto.address || '').trim(),
+        city: String(dto.city || '').trim(),
+        state: String(dto.state || '').trim(),
+        totalFee: fees.totalFee,
+        discount: fees.discount,
+        GSTAmount: fees.gst,
+        GSTPercentage: fees.gstPercentage,
+      };
+      for (const key of [...ORDER_PAYMENT_INPUT_KEYS, ...PROTECTED_ORDER_KEYS, ...ORDER_STAGE_KEYS, ...ORDER_WORKFLOW_KEYS]) {
         delete base[key];
       }
       if (!isRegistration && dto.registrationAmount !== undefined) {
@@ -551,10 +816,20 @@ export class OrderService {
           _id: orderId,
           // Stored exactly as before (string) – existing queries and
           // reports match counsellorId as a string.
-          counsellorId: userId,
-          counsellorName: user.name,
+          counsellorId: owner.counsellorId,
+          counsellorName: owner.counsellorName,
+          punchedFor: owner.punchedFor,
+          createdBy: new Types.ObjectId(userId),
+          createdByName: user.name,
+          approvalStatus: OrderApprovalStatus.PENDING_MANAGER,
           orderType: isRegistration ? OrderType.REGISTRATION : OrderType.ADMISSION,
-          ...(isRegistration ? { registrationAmount, registrationDate } : { admissionDate: new Date() }),
+          ...(isRegistration
+            ? {
+                registrationAmount,
+                registrationDate,
+                registrationPaymentMode: cleanMode((dto.lumpsumPayments || [])[0]?.paymentMode),
+              }
+            : { admissionDate: new Date(), ...this.admissionPaymentOf(financial.lumpsumPayments || [], dto.orderDate) }),
           ...(leadId ? { leadId } : {}),
         };
 
@@ -603,6 +878,9 @@ export class OrderService {
       });
 
       await this.logOrderToLeadHistory(order, userId, isRegistration ? 'registration' : 'admission');
+      // Pending Manager Approval + pop-up for the responsible manager; close the "punch the order" task.
+      await this.approvals.onSubmitted(String(order._id), actor || { userId, name: user.name });
+      await this.pendingTasks.resolveForOrder(order);
 
       return order;
     } catch (error: any) {
@@ -680,6 +958,25 @@ export class OrderService {
       ];
     }
     if (status) query.status = status;
+    // Approval workflow filter (older orders have no approvalStatus field).
+    if (filters.approvalStatus) {
+      const a = String(filters.approvalStatus);
+      const extra: any =
+        a === OrderApprovalStatus.APPROVED
+          ? { Approved: true }
+          : a === OrderApprovalStatus.PENDING_ADMIN
+            ? { Approved: { $ne: true }, managerApproved: true, approvalStatus: { $nin: [OrderApprovalStatus.REJECTED, OrderApprovalStatus.SENT_BACK] } }
+            : a === OrderApprovalStatus.PENDING_MANAGER
+              ? { Approved: { $ne: true }, managerApproved: { $ne: true }, approvalStatus: { $nin: [OrderApprovalStatus.REJECTED, OrderApprovalStatus.SENT_BACK] } }
+              : { Approved: { $ne: true }, approvalStatus: a };
+      query.$and = [...(query.$and || []), extra];
+    }
+    if (filters.punchedFor === OrderPunchedFor.COMPANY) query.punchedFor = OrderPunchedFor.COMPANY;
+    else if (filters.punchedFor === OrderPunchedFor.SUBORDINATE) query.punchedFor = OrderPunchedFor.SUBORDINATE;
+    if (filters.leadId && Number.isFinite(Number(filters.leadId))) query.leadId = Number(filters.leadId);
+    if (filters.courseVertical && Types.ObjectId.isValid(String(filters.courseVertical))) {
+      query.courseVertical = new Types.ObjectId(String(filters.courseVertical));
+    }
     // Registration = only the registration amount taken; Admission = everything else (older orders have no type).
     if (filters.orderType === OrderType.REGISTRATION) query.orderType = OrderType.REGISTRATION;
     else if (filters.orderType === OrderType.ADMISSION) query.orderType = { $ne: OrderType.REGISTRATION };
@@ -760,6 +1057,72 @@ export class OrderService {
     });
 
     const fields: Record<string, any> = { ...(dto || {}) };
+    for (const key of ORDER_WORKFLOW_KEYS) delete fields[key];
+    delete fields.counsellorId;
+
+    // Fee is always recomputed on the server (no drift between form and order).
+    // Address / city / state / pool stay compulsory on edits too.
+    for (const [key, label] of [['address', 'Address'], ['city', 'City'], ['state', 'State']] as const) {
+      if (fields[key] === undefined) continue;
+      fields[key] = String(fields[key] || '').trim();
+      if (!fields[key]) throw new BadRequestException(`${label} is required`);
+    }
+    if (fields.courseVertical !== undefined && !Types.ObjectId.isValid(String(fields.courseVertical || ''))) {
+      throw new BadRequestException('Pool (course vertical) is required');
+    }
+
+    if (['totalFee', 'discount', 'GSTEnabled', 'GSTAmount', 'GSTPercentage', 'finalFee'].some((k) => fields[k] !== undefined)) {
+      const pctSent = fields.GSTPercentage !== undefined;
+      const merged = {
+        totalFee: fields.totalFee ?? existing.totalFee,
+        discount: fields.discount ?? existing.discount,
+        GSTEnabled: fields.GSTEnabled ?? existing.GSTEnabled,
+        // a sent percentage wins; otherwise keep the saved rate (or the saved amount on old orders)
+        GSTPercentage: pctSent ? fields.GSTPercentage : (existing as any).GSTPercentage,
+        GSTAmount: pctSent || (existing as any).GSTPercentage != null ? undefined : fields.GSTAmount ?? existing.GSTAmount,
+        finalFee: fields.finalFee,
+      };
+      const fees = computeOrderFees(merged);
+      fields.totalFee = fees.totalFee;
+      fields.discount = fees.discount;
+      fields.GSTAmount = fees.gst;
+      fields.GSTPercentage = fees.gstPercentage;
+      fields.finalFee = fees.finalFee;
+    }
+
+    // Registration amount is frozen once punched (MOM point 10) - only an admin can
+    // change it on a registration order. Once the registration becomes the admission
+    // (conversion, and every later edit) it is frozen for everyone, admins included.
+    const actorIsAdmin = isAdminUser(actor) || !!actor?.isSuperAdmin;
+    const regFrozenForAll = this.isRegistrationFrozenForAll(existing, fields.orderType);
+    if ((!actorIsAdmin || regFrozenForAll) && toMoney(existing.registrationAmount) > 0) {
+      const frozen = toMoney(existing.registrationAmount);
+      const why = regFrozenForAll
+        ? 'is frozen once the registration is completed as the admission'
+        : 'is locked once punched. Ask an admin to correct it';
+      const sentReg = fields.registrationAmount;
+      if (sentReg !== undefined && sentReg !== null && Math.abs(toMoney(sentReg) - frozen) > 0.009) {
+        throw new BadRequestException(`The registration amount (₹${frozen}) ${why}.`);
+      }
+      if (fields.registrationDate && existing.registrationDate && dayKey(fields.registrationDate) !== dayKey(existing.registrationDate)) {
+        throw new BadRequestException(`The registration date ${why}.`);
+      }
+      if (Array.isArray(fields.lumpsumPayments)) {
+        for (const entry of (existing.lumpsumPayments || []) as any[]) {
+          if (!(toMoney(entry.registrationAmount) > 0)) continue;
+          const next = fields.lumpsumPayments.find((e: any) => e?._id && String(e._id) === String(entry._id));
+          if (!next) {
+            throw new BadRequestException(`The registration payment cannot be removed: it ${why}.`);
+          }
+          if (next.registrationAmount !== undefined && Math.abs(toMoney(next.registrationAmount) - toMoney(entry.registrationAmount)) > 0.009) {
+            throw new BadRequestException(`The registration amount (₹${toMoney(entry.registrationAmount)}) ${why}.`);
+          }
+        }
+      }
+    }
+
+    // EMI date cannot be before the order / loan date.
+    if (Array.isArray(fields.loans)) this.assertLoanDates(fields.loans, fields.orderDate || existing.orderDate, (existing as any).loans);
 
     // Registration -> Admission: same record (email is unique). The registration
     // amount + date stay on the order and in the lumpsum entry as history.
@@ -772,6 +1135,29 @@ export class OrderService {
     if (converting) {
       stageSet.orderType = OrderType.ADMISSION;
       stageSet.admissionDate = new Date();
+      // Registration payment stays as it was; the admission payment (new money on
+      // the registration entry, or a new lumpsum) is stored apart with its own date / mode.
+      const regEntry: any = (existing.lumpsumPayments || []).find((e: any) => toMoney(e.registrationAmount) > 0);
+      const inputs: any[] = Array.isArray(fields.lumpsumPayments) ? fields.lumpsumPayments : [];
+      const topUp = regEntry
+        ? inputs.find(
+            (i) => i?._id && String(i._id) === String(regEntry._id) && toMoney(i.amountReceived) - toMoney(regEntry.amountReceived) > 0.009,
+          )
+        : undefined;
+      const fresh = inputs.find((i) => !i?._id && toMoney(i?.amountReceived ?? i?.amount) > 0);
+      // date / mode of the registration entry changed for the admission (no new money yet)
+      const regEdited = regEntry
+        ? inputs.find((i) => i?._id && String(i._id) === String(regEntry._id) && (i.paymentDate !== undefined || i.paymentMode !== undefined))
+        : undefined;
+      const src = topUp || fresh || regEdited;
+      if (src) {
+        stageSet.admissionPaymentDate = src.paymentDate ? new Date(src.paymentDate) : new Date();
+        // an unchanged mode is not sent: the top-up then came the same way as the entry
+        stageSet.admissionPaymentMode = cleanMode(src.paymentMode) || (src !== fresh ? cleanMode(regEntry.paymentMode) : undefined);
+      }
+      if (!existing.registrationPaymentMode && regEntry?.paymentMode) {
+        stageSet.registrationPaymentMode = regEntry.registrationPaymentMode || regEntry.paymentMode;
+      }
     } else if (isRegistrationOrder) {
       const first: any = Array.isArray(fields.lumpsumPayments) ? fields.lumpsumPayments[0] : undefined;
       const reg = fields.registrationAmount ?? first?.registrationAmount;
@@ -878,12 +1264,31 @@ export class OrderService {
           },
         );
       }
+      await this.afterOrderEdited(existing, actor, converting);
       const updated: any = await this.findById(id);
       await this.logOrderToLeadHistory(updated, actor?.userId, converting ? 'converted' : 'updated');
       return updated;
     }
 
-    return this.orderModel.findByIdAndUpdate(id, fields, { new: true });
+    const saved = await this.orderModel.findByIdAndUpdate(id, fields, { new: true });
+    await this.afterOrderEdited(existing, actor, false);
+    return saved;
+  }
+
+  /**
+   * A sent back / rejected order that the counsellor corrected goes back to
+   * the manager; a converted registration is a new admission to approve.
+   */
+  private async afterOrderEdited(existing: any, actor: any, converting: boolean) {
+    const status = deriveApprovalStatus(existing);
+    const id = String(existing._id);
+    if (converting) {
+      await this.approvals.onSubmitted(id, actor, false);
+      const fresh: any = await this.orderModel.findById(id).select('_id leadId mobile email orderType').lean();
+      await this.pendingTasks.resolveForOrder(fresh);
+    } else if (status === OrderApprovalStatus.SENT_BACK || status === OrderApprovalStatus.REJECTED) {
+      await this.approvals.onSubmitted(id, actor, true);
+    }
   }
 
   /** Completes a Registration as the admission (see update()). */
@@ -970,6 +1375,7 @@ export class OrderService {
         actionBy: String(actorId),
         changes: {
           event,
+          title: ORDER_EVENT_TITLE[event],
           orderId: String(order._id),
           orderType: order.orderType || OrderType.ADMISSION,
           studentName: order.studentName,
@@ -977,7 +1383,11 @@ export class OrderService {
           finalFee: order.finalFee,
           registrationAmount: order.registrationAmount || 0,
           registrationDate: order.registrationDate,
+          registrationPaymentMode: order.registrationPaymentMode,
           admissionDate: order.admissionDate,
+          admissionPaymentDate: order.admissionPaymentDate,
+          admissionPaymentMode: order.admissionPaymentMode,
+          punchedBy: order.createdByName,
           amountReceived: summary.actualReceivedRevenue ?? summary.lumpsumReceived ?? 0,
           paymentModes: order.paymentModes || (order.paymentMode ? [order.paymentMode] : []),
           counsellorName: order.counsellorName || order.counsellorId?.name,
@@ -992,8 +1402,23 @@ export class OrderService {
 
   /** PATCH /order/:id/financials – add/update payment entries and credits. */
   async updateFinancials(id: string, dto: any, user: any) {
-    const before: any = await this.orderModel.findById(id).select('paymentSummary Approved subscriptions').lean();
+    const before: any = await this.orderModel
+      .findById(id)
+      .select('paymentSummary Approved subscriptions orderDate orderType registrationAmount lumpsumPayments loans approvalStatus managerApproved')
+      .lean();
     if (!before) throw new NotFoundException('Order not found');
+    if (Array.isArray(dto?.loans)) this.assertLoanDates(dto.loans, before.orderDate, before.loans);
+    // Registration payment stays locked for non-admins (MOM point 10), and for
+    // everyone once the registration has become the admission.
+    if ((this.isRegistrationFrozenForAll(before) || (!isAdminUser(user) && !user?.isSuperAdmin)) && Array.isArray(dto?.lumpsumPayments)) {
+      for (const entry of (before.lumpsumPayments || []) as any[]) {
+        if (!(toMoney(entry.registrationAmount) > 0)) continue;
+        const next = dto.lumpsumPayments.find((e: any) => e?._id && String(e._id) === String(entry._id));
+        if (!next || (next.registrationAmount !== undefined && Math.abs(toMoney(next.registrationAmount) - toMoney(entry.registrationAmount)) > 0.009)) {
+          throw new BadRequestException(`The registration payment (₹${toMoney(entry.registrationAmount)}) is locked once punched. Ask an admin to correct it.`);
+        }
+      }
+    }
 
     // Approved order whose gateway-linked subscription plan is changed or
     // removed: possible only while the student has not authorised the Razorpay
@@ -1221,9 +1646,12 @@ export class OrderService {
    */
   async assertOrderAccess(id: string, user: any) {
     if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid order id');
-    const order = await this.orderModel.findById(id).select('counsellorId').lean();
+    const order: any = await this.orderModel.findById(id).select('counsellorId createdBy').lean();
     if (!order) throw new NotFoundException('Order not found');
-    if (isAdminUser(user)) return;
+    if (isAdminUser(user) || user?.isSuperAdmin) return;
+    if (hasPermission(user, PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.READ_ALL)) return;
+    // the person who punched it for a subordinate / the company keeps access
+    if (order.createdBy && String(order.createdBy) === String(user?.userId)) return;
     const allowed = await this.getUserAndSubordinateIds(String(user?.userId));
     if (!allowed.includes(String(order.counsellorId))) {
       throw new ForbiddenException('You do not have access to this order');
@@ -1240,10 +1668,17 @@ export class OrderService {
    */
   async managerApproveOrder(id: string, user: any) {
     if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid order id');
-    const order: any = await this.orderModel.findById(id).select('counsellorId Approved managerApproved orderType').lean();
+    const order: any = await this.orderModel.findById(id).select('counsellorId createdBy Approved managerApproved orderType approvalStatus').lean();
     if (!order) throw new NotFoundException('Order not found');
     if (order.Approved) throw new BadRequestException('This order is already approved by admin');
     if (order.managerApproved) throw new BadRequestException('This order is already manager approved');
+    const st = deriveApprovalStatus(order);
+    if (st === OrderApprovalStatus.SENT_BACK || st === OrderApprovalStatus.REJECTED) {
+      throw new BadRequestException(`This order was ${st.toLowerCase()}. The counsellor must correct and resubmit it first.`);
+    }
+    if (!isAdminUser(user) && order.createdBy && String(order.createdBy) === String(user?.userId)) {
+      throw new ForbiddenException('You cannot approve your own order. Your senior must approve it.');
+    }
 
     const userId = String(user?.userId || '');
     if (!isAdminUser(user)) {
@@ -1286,6 +1721,7 @@ export class OrderService {
       referenceType: 'ORDER',
       meta: { message: 'Order approved by manager', orderId: id },
     });
+    await this.approvals.onManagerApproved(id, user);
     return this.findById(id);
   }
 
@@ -1293,8 +1729,15 @@ export class OrderService {
     return this.invoiceService.pdf(id);
   }
 
-  async approveOrder(id: string, approvedBy: string) {
+  async approveOrder(id: string, approvedBy: string, actor?: any) {
+    const current: any = await this.orderModel.findById(id).select('approvalStatus Approved managerApproved').lean();
+    if (!current) throw new NotFoundException('Order not found');
+    const st = deriveApprovalStatus(current);
+    if (st === OrderApprovalStatus.SENT_BACK || st === OrderApprovalStatus.REJECTED) {
+      throw new BadRequestException(`This order was ${st.toLowerCase()}. The counsellor must correct and resubmit it first.`);
+    }
     const order = await this.financialService.approve(id, approvedBy);
+    await this.approvals.onApproved(id, actor || { userId: approvedBy });
     // Invoice mail to student + counsellor (background, once per order).
     void this.invoiceService.sendApprovalInvoice(id);
     await this.userActivityLogic.log({

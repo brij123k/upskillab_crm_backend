@@ -131,14 +131,16 @@ describe('HR letters', () => {
     expect(profile.experience).toMatchObject({ isFresher: false, companies: [{ companyName: 'Acme', ctc: 300000 }] });
   });
 
+  const OFFER_JOINING = new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10);
   it('offer letter needs the permission and an approved onboarding', async () => {
-    const dto = { designation: 'BDE', joiningDate: '2026-12-15', annualCtc: 360000, fileUrl: PDF };
+    // always in the future, or the offer counts as expired (joining date passed)
+    const dto = { designation: 'BDE', joiningDate: OFFER_JOINING, annualCtc: 360000, fileUrl: PDF };
     await expect(svc.saveOffer(String(CAND), dto, hr([]))).rejects.toThrow('offer letters');
     await expect(svc.saveOffer(String(CAND), dto, hr(['offer_letters']))).rejects.toThrow('Approve the onboarding');
     await userModel.updateOne({ _id: CAND }, { $set: { 'onboarding.status': 'approved' } });
     await expect(svc.saveOffer(String(CAND), { ...dto, fileUrl: 'not-a-url' }, hr(['offer_letters']))).rejects.toThrow('PDF');
     const s: any = await svc.saveOffer(String(CAND), { ...dto, number: 'UPL/HR/OL/2026/001' }, hr(['offer_letters']));
-    expect(s.offerLetter).toMatchObject({ status: 'generated', designation: 'BDE', joiningDate: '2026-12-15' });
+    expect(s.offerLetter).toMatchObject({ status: 'generated', designation: 'BDE', joiningDate: OFFER_JOINING });
   });
 
   it('reference numbers go up', async () => {

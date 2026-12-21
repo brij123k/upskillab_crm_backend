@@ -627,8 +627,10 @@ export class UserLogic {
 
     if (dto.departmentId)
       profilePayload.departmentId = new Types.ObjectId(dto.departmentId);
-    if (dto.reportingSeniorId)
+    if (dto.reportingSeniorId) {
+      await this.profileLogic.assertNoReportingLoop(userId, dto.reportingSeniorId);
       profilePayload.reportingSeniorId = new Types.ObjectId(dto.reportingSeniorId);
+    }
     if (dto.education)
       profilePayload.education = dto.education;
     if (dto.salary)
@@ -696,7 +698,6 @@ export class UserLogic {
 ) {
       return this.userData.getAllUsers(status);
     }
-    console.log(user,"user")
     const userId = user._id || user.userId;
     // 1️⃣ Get profile of requested user
     const profile = await this.profileData.findByUserId(userId);

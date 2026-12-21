@@ -26,6 +26,37 @@ export enum OrderType {
   ADMISSION = 'Admission',
 }
 
+/**
+ * Approval workflow of an order (MOM 2026-12-19):
+ * created -> Pending Manager Approval -> (manager) Pending Admin Approval -> (admin) Approved.
+ * A manager / admin can also Reject or Send Back for correction (remarks required);
+ * the creator then edits the order and it goes back to Pending Manager Approval.
+ * Older orders have no value: see deriveApprovalStatus().
+ */
+export enum OrderApprovalStatus {
+  PENDING_MANAGER = 'Pending Manager Approval',
+  PENDING_ADMIN = 'Pending Admin Approval',
+  APPROVED = 'Approved',
+  REJECTED = 'Rejected',
+  SENT_BACK = 'Sent Back',
+}
+
+/** Status of any order, also older ones saved before approvalStatus existed. */
+export function deriveApprovalStatus(order: any): OrderApprovalStatus {
+  if (order?.Approved) return OrderApprovalStatus.APPROVED;
+  const s = order?.approvalStatus;
+  if (s === OrderApprovalStatus.REJECTED || s === OrderApprovalStatus.SENT_BACK) return s;
+  if (order?.managerApproved) return OrderApprovalStatus.PENDING_ADMIN;
+  return OrderApprovalStatus.PENDING_MANAGER;
+}
+
+/** Whom the order was punched for: own name, a subordinate, or the company. */
+export enum OrderPunchedFor {
+  SELF = 'self',
+  SUBORDINATE = 'subordinate',
+  COMPANY = 'company',
+}
+
 /** Version 2 = multi-source payment structure (arrays + credits). */
 export const CURRENT_PAYMENT_SCHEMA_VERSION = 2;
 
@@ -112,6 +143,20 @@ export class LumpsumPaymentEntry {
    */
   @Prop({ default: 0, min: 0 })
   registrationAmount: number;
+
+  /**
+   * Frozen copy of the registration payment (date / mode / reference) on the
+   * registration entry. paymentDate / paymentMode then show the latest money
+   * added to the entry (e.g. the admission payment, on another day / mode).
+   */
+  @Prop()
+  registrationPaymentDate: Date;
+
+  @Prop()
+  registrationPaymentMode: string;
+
+  @Prop()
+  registrationTransactionId: string;
 
   @Prop()
   paymentDate: Date;
@@ -490,6 +535,10 @@ export class Order {
   @Prop()
   GSTAmount: number;
 
+  /** GST rate in % (default 18). GSTAmount = (totalFee - discount) x rate / 100. */
+  @Prop()
+  GSTPercentage: number;
+
   @Prop()
   registrationAmount: number;
 
@@ -506,9 +555,20 @@ export class Order {
   @Prop()
   registrationDate?: Date;
 
+  /** Mode of the registration payment (UPI / Cash / ...). */
+  @Prop()
+  registrationPaymentMode?: string;
+
   /** When the order became an admission (create time for direct admissions). */
   @Prop()
   admissionDate?: Date;
+
+  /** Date / mode of the money paid at admission (lumpsum), kept apart from the registration payment. */
+  @Prop()
+  admissionPaymentDate?: Date;
+
+  @Prop()
+  admissionPaymentMode?: string;
 
   /** Sales lead (Lead.leadId) the order was created from, for lead history. */
   @Prop({ index: true })
@@ -578,6 +638,46 @@ export class Order {
 
   @Prop()
   managerApprovedAt?: Date;
+
+  /** See OrderApprovalStatus (missing on older orders -> deriveApprovalStatus). */
+  @Prop({ enum: OrderApprovalStatus, index: true })
+  approvalStatus?: OrderApprovalStatus;
+
+  /** Remarks of the last reject / send back (shown to the creator). */
+  @Prop()
+  approvalRemarks?: string;
+
+  /** Every approval step: submitted, manager_approved, approved, rejected, sent_back, resubmitted. */
+  @Prop({
+    type: [
+      {
+        _id: false,
+        action: String,
+        status: String,
+        by: { type: Types.ObjectId, ref: 'User' },
+        byName: String,
+        remarks: String,
+        at: Date,
+      },
+    ],
+    default: undefined,
+  })
+  approvalHistory?: { action: string; status?: string; by?: Types.ObjectId; byName?: string; remarks?: string; at: Date }[];
+
+  /** The user who actually punched the order (counsellorId is who it is credited to). */
+  @Prop({ type: Types.ObjectId, ref: 'User', index: true })
+  createdBy?: Types.ObjectId;
+
+  @Prop()
+  createdByName?: string;
+
+  /** self | subordinate | company (missing = self). */
+  @Prop({ enum: OrderPunchedFor })
+  punchedFor?: OrderPunchedFor;
+
+  /** Sequential fee receipt number (given when the receipt is first issued). */
+  @Prop({ index: true, sparse: true })
+  receiptNo?: number;
 
   /**
    * Upskillab LMS link (admin chose "create LMS user" on approval).

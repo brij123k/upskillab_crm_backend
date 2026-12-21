@@ -168,25 +168,33 @@ toggleBlock(userId: string, isBlocked: boolean) {
     .lean();
 }
 
+  /**
+   * Everyone under a senior (same department), level by level: one query per
+   * level, not per person. A reporting loop (A -> B -> A) used to make this run
+   * forever; people already visited (and the senior) are skipped now.
+   */
   async findAllSubordinates(
   seniorUserId: string,
   departmentId: string,
 ) {
   const result: any[] = [];
-  const stack = [seniorUserId];
-  while (stack.length) {
-    const currentSenior = stack.pop();
+  const visited = new Set<string>([String(seniorUserId)]);
+  let level: string[] = [String(seniorUserId)];
+  for (let depth = 0; level.length && depth < 50; depth++) {
     const juniors = await this.profileModel.find({
-      reportingSeniorId: new Types.ObjectId(currentSenior),
+      reportingSeniorId: { $in: level.filter((id) => Types.ObjectId.isValid(id)).map((id) => new Types.ObjectId(id)) },
       departmentId: new Types.ObjectId(departmentId),
     });
-
+    const next: string[] = [];
     for (const junior of juniors) {
+      const id = junior.userId?.toString();
+      if (!id || visited.has(id)) continue; // loop in the reporting chain / duplicate profile
+      visited.add(id);
       result.push(junior);
-      stack.push(junior.userId.toString());
+      next.push(id);
     }
+    level = next;
   }
-
   return result;
 }
 

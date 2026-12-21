@@ -7,8 +7,11 @@ import {
   IsDateString,
   IsObject,
   IsBoolean,
+  IsNotEmpty,
+  Max,
+  Min,
 } from 'class-validator';
-import { OrderType, PaymentMode } from 'src/schema/order_Management/order.schema';
+import { OrderPunchedFor, OrderType, PaymentMode } from 'src/schema/order_Management/order.schema';
 import { OrderPaymentSourcesDto } from './order-payment.dto';
 
 /**
@@ -44,20 +47,24 @@ export class CreateOrderDto extends OrderPaymentSourcesDto {
   @IsString()
   education: string;
 
-  @ApiPropertyOptional()
+  @ApiProperty()
   @IsString()
+  @IsNotEmpty({ message: 'Address is required' })
   address: string;
 
-  @ApiPropertyOptional()
+  @ApiProperty()
   @IsString()
+  @IsNotEmpty({ message: 'City is required' })
   city: string;
 
-  @ApiPropertyOptional()
+  @ApiProperty()
   @IsString()
+  @IsNotEmpty({ message: 'State is required' })
   state: string;
 
   @ApiProperty()
   @IsString()
+  @IsNotEmpty({ message: 'Pool (course vertical) is required' })
   courseVertical: string;
 
   @ApiPropertyOptional()
@@ -84,9 +91,19 @@ export class CreateOrderDto extends OrderPaymentSourcesDto {
   @IsBoolean()
   GSTEnabled: boolean;
 
-  @ApiPropertyOptional()
+  /** GST rate in % (default 18 when GST is on). The amount is worked out on the server. */
+  @ApiPropertyOptional({ default: 18 })
+  @IsOptional()
   @IsNumber()
-  GSTAmount: number;
+  @Min(0)
+  @Max(100)
+  GSTPercentage?: number;
+
+  /** Kept for old clients: ignored when GSTPercentage is sent (the server computes it). */
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  GSTAmount?: number;
 
   @ApiPropertyOptional({
     enum: PaymentMode,
@@ -152,6 +169,18 @@ export class CreateOrderDto extends OrderPaymentSourcesDto {
   @IsOptional()
   @IsNumber()
   leadId?: number;
+
+  /** Manager punching for: self (default) | subordinate (counsellorId) | company. */
+  @ApiPropertyOptional({ enum: OrderPunchedFor })
+  @IsOptional()
+  @IsEnum(OrderPunchedFor)
+  punchedFor?: OrderPunchedFor;
+
+  /** Team member the order is credited to (punchedFor = subordinate). */
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  counsellorId?: string;
 }
 
 import { PartialType } from '@nestjs/swagger';

@@ -1,3 +1,4 @@
+import { PendingOrderTaskService } from 'src/api/order_management/pending-tasks/pending-order-task.service';
 import { buildDateCondition, endOfDay, idInAnyForm } from 'src/common/utils/filter.util';
 import { BadRequestException, Injectable, NotFoundException, InternalServerErrorException, ForbiddenException } from '@nestjs/common';
 import axios from 'axios';
@@ -66,6 +67,7 @@ export class LeadLogic {
     private readonly userActivityLogic: UserActivityLogic,
     private readonly notificationEngine: NotificationEngineService,
     private readonly leadStageHistoryService:LeadStageHistoryService,
+    private readonly pendingOrderTasks: PendingOrderTaskService,
   ) { }
 
   private canViewLeadDetails(user?: any) {
@@ -8450,6 +8452,9 @@ level:
     if (!lead) {
       throw new NotFoundException("Lead Not found")
     }
+    if (dto.stageId && dto.stageId !== existingLead.stageId?.toString() && leadStage?.name) {
+      await this.pendingOrderTasks.onStageChanged(lead, leadStage.name, userId, 'manual');
+    }
 
     await this.leadHistoryLogic.log({
       leadId: lead?.leadId.toString(),
@@ -8708,6 +8713,8 @@ if (!meetLink) {
       },
     });
     this.leadStageHistoryService.createHistory({leadId:existingLead._id.toString(),stageId:existstage._id.toString(),stageName:existstage.name,userId:user?.userId});  
+    // Registration / Admission Done without an order -> mandatory "punch the order" task.
+    await this.pendingOrderTasks.onStageChanged(lead, existstage.name, userId, 'manual');
     await this.userActivityLogic.log({
     userId: userId,
     action: 'Lead_Stage',
@@ -8745,6 +8752,7 @@ if (!meetLink) {
       throw new NotFoundException("Lead Not found")
     }
     this.leadStageHistoryService.createHistory({leadId:existingLead._id.toString(),stageId:stageId,stageName:existstage.name,userId});  
+    await this.pendingOrderTasks.onStageChanged(lead, existstage.name, userId, 'payment_link');
     const stage = existingLead.stageId as any;
     await this.leadHistoryLogic.log({
       leadId: lead?.leadId.toString(),
@@ -9002,7 +9010,7 @@ if (!meetLink) {
       const stage = await this.leadStageModel.findById(new Types.ObjectId(lead.stageId));
       console.log(lead,"!")
       this.leadStageHistoryService.createHistory({leadId:lead._id.toString(),stageId:stageId,stageName:stageExsist.name,userId:currentUserId});  
-      console.log("added")
+      await this.pendingOrderTasks.onStageChanged(lead, stageExsist.name, currentUserId, 'bulk');
       await this.leadHistoryLogic.log({
         leadId: lead?.leadId.toString(),
         actionType: LeadActionType.STAGE_CHANGED,

@@ -773,6 +773,14 @@ export function normalizeLumpsumInput(input: any, ctx: FinancialContext = {}) {
       : toMoney(input?.amount),
     amountReceived: sumBy(receipts, (r: any) => r.amount),
     registrationAmount,
+    // frozen copy of the registration payment (see LumpsumPaymentEntry)
+    ...(registrationAmount > 0
+      ? {
+          registrationPaymentDate: paymentDate || now,
+          registrationPaymentMode: cleanString(input?.paymentMode),
+          registrationTransactionId: transactionId,
+        }
+      : {}),
     paymentDate,
     transactionId,
     status:

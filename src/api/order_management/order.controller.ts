@@ -33,6 +33,8 @@ import { PendingCreditNotificationService } from './credits/pending-credit-notif
 import { OrderTargetReportService } from './reports/order-target-report.service';
 import { OrderLmsService } from './lms/order-lms.service';
 import { RazorpaySubscriptionService } from './razorpay/razorpay-subscription.service';
+import { OrderApprovalService } from './approval/order-approval.service';
+import { PendingOrderTaskService } from './pending-tasks/pending-order-task.service';
 @ApiTags('Order')
 @Controller('order')
 export class OrderController {
@@ -43,7 +45,76 @@ export class OrderController {
         private readonly targetReport: OrderTargetReportService,
         private readonly lms: OrderLmsService,
         private readonly razorpay: RazorpaySubscriptionService,
+        private readonly approvals: OrderApprovalService,
+        private readonly pendingTasks: PendingOrderTaskService,
     ) { }
+
+    /* ============ ORDER WORKFLOW (MOM 2026-12-19) – declared before ':id' ============ */
+
+    /** Team members a manager can punch an order for (+ company option). */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Get('workflow/punch-options')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.CREATE)
+    punchOptions(@Req() req: any) {
+        return this.service.punchOptions(req.user);
+    }
+
+    /** Leads at Registration / Admission Done of the logged-in user without an order (mandatory pop-up). */
+    @UseGuards(JwtAuthGuard)
+    @Get('workflow/pending-tasks/mine')
+    myPendingTasks(@Req() req: any) {
+        return this.pendingTasks.mine(req.user);
+    }
+
+    /** Admin: all; seniors: their team. Query: status(open|done|cancelled|all), stage, userId, from, to, search. */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Get('workflow/pending-tasks')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.READ)
+    pendingTasksList(@Query() query: any, @Req() req: any) {
+        return this.pendingTasks.list(query, req.user);
+    }
+
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Post('workflow/pending-tasks/:id/cancel')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.READ)
+    cancelPendingTask(@Param('id') id: string, @Body() body: any, @Req() req: any) {
+        return this.pendingTasks.cancel(id, body?.reason, req.user);
+    }
+
+    /** Orders waiting for the logged-in manager (mandatory pop-up); admins get their queue non-blocking. */
+    @UseGuards(JwtAuthGuard)
+    @Get('workflow/approvals/mine')
+    myApprovals(@Req() req: any) {
+        return this.approvals.mine(req.user);
+    }
+
+    /** Pending approvals across teams (admin: all; seniors: their team). */
+    @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
+    @Roles('Admin', 'bd')
+    @Get('workflow/approvals')
+    @RequirePermission(PERMISSIONS.Orders.MODULE, PERMISSIONS.Orders.ACTIONS.READ)
+    approvalsList(@Query() query: any, @Req() req: any) {
+        return this.approvals.list(query, req.user);
+    }
+
+    /** Reject (remarks required). Manager of the team or admin. */
+    @UseGuards(JwtAuthGuard, RoleGuard)
+    @Roles('Admin', 'bd')
+    @Patch('reject/:id')
+    reject(@Param('id') id: string, @Body() body: any, @Req() req: any) {
+        return this.approvals.decide(id, 'reject', body?.remarks, req.user);
+    }
+
+    /** Send back for correction (remarks required). Manager of the team or admin. */
+    @UseGuards(JwtAuthGuard, RoleGuard)
+    @Roles('Admin', 'bd')
+    @Patch('send-back/:id')
+    sendBack(@Param('id') id: string, @Body() body: any, @Req() req: any) {
+        return this.approvals.decide(id, 'send_back', body?.remarks, req.user);
+    }
 
     /**
      * Existing order of a student for the create form (by email / mobile / lead):
@@ -88,7 +159,7 @@ export class OrderController {
         PERMISSIONS.Orders.ACTIONS.CREATE,
     )
     create(@Body() dto: CreateOrderDto, @Req() req) {
-        return this.service.createOrder(dto, req.user.userId);
+        return this.service.createOrder(dto, req.user.userId, req.user);
     }
 
     @UseGuards(JwtAuthGuard, RoleGuard, PermissionGuard)
@@ -109,7 +180,8 @@ export class OrderController {
         PERMISSIONS.Orders.MODULE,
         PERMISSIONS.Orders.ACTIONS.READ,
     )
-    getOne(@Param('id') id: string) {
+    async getOne(@Param('id') id: string, @Req() req: any) {
+        await this.service.assertOrderAccess(id, req.user);
         return this.service.findById(id);
     }
 
@@ -120,7 +192,8 @@ export class OrderController {
         PERMISSIONS.Orders.MODULE,
         PERMISSIONS.Orders.ACTIONS.UPDATE,
     )
-    update(@Param('id') id: string, @Body() dto: UpdateOrderDto, @Req() req: any) {
+    async update(@Param('id') id: string, @Body() dto: UpdateOrderDto, @Req() req: any) {
+        await this.service.assertOrderAccess(id, req.user);
         return this.service.update(id, dto, req.user);
     }
 
@@ -280,7 +353,7 @@ export class OrderController {
             throw new ForbiddenException('Only an admin can give the final approval. Use manager approval instead.');
         }
         const approvedBy = req.user.userId;
-        const result: any = await this.service.approveOrder(id, approvedBy);
+        const result: any = await this.service.approveOrder(id, approvedBy, req.user);
 
         // Subscription plans → Razorpay autopay (a failure does not undo the approval;
         // the admin can retry with POST /razorpay/subscriptions/:orderId).

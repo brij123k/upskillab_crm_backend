@@ -4,7 +4,7 @@ import { Model, Types } from 'mongoose';
 import PDFDocument from 'pdfkit';
 import { Order } from 'src/schema/order_Management/order.schema';
 import { EmailService } from 'src/common/services/email.service';
-import { UPSKILLAB_LOGO_PNG } from 'src/common/assets/upskillab-logo';
+import { UPSKILLAB_WORDMARK_PNG, UPSKILLAB_WORDMARK_SIZE } from 'src/common/assets/upskillab-wordmark';
 
 const BRAND = '#f97316';
 const INK = '#0f172a';
@@ -30,183 +30,296 @@ export function invoiceNumberFor(order: any): string {
   return `UPS-${ym}-${String(order._id).slice(-6).toUpperCase()}`;
 }
 
-type Row = { label: string; detail?: string; amount: string; bold?: boolean; tone?: string };
+/* ------------------------------------------------------------------ */
+/* Fee receipt / tax invoice (MOM 2026-12-19 format)                    */
+/* ------------------------------------------------------------------ */
 
-/** Payment lines + totals from the order's v2 payment structure. */
-function breakdown(order: any) {
-  const rows: Row[] = [];
-  const lumpsums = (order.lumpsumPayments || []).filter((l: any) => l.status !== 'Failed' && l.status !== 'Refunded');
-  lumpsums.forEach((l: any, i: number) => {
-    const reg = Number(l.registrationAmount) || 0;
-    const received = Number(l.amountReceived) || 0;
-    rows.push({
-      label: lumpsums.length > 1 ? `Lumpsum #${i + 1}` : 'Lumpsum',
-      detail: [`Reg. ${money(reg)} + Admission ${money(Math.max(0, received - reg))}`, l.paymentMode].filter(Boolean).join('  |  '),
-      amount: money(received),
-    });
-  });
-  const loans = (order.loans || []).filter((l: any) => l.disbursementStatus !== 'Cancelled');
-  loans.forEach((l: any, i: number) => {
-    rows.push({
-      label: `Loan${loans.length > 1 ? ` #${i + 1}` : ''} - ${l.loanPartner?.name || 'Loan partner'}`,
-      detail: `Disbursement: ${l.disbursementStatus || 'Pending'} (${money(l.disbursementAmount)})`,
-      amount: money(l.loanAmount),
-    });
-  });
-  (order.subscriptions || []).forEach((s: any, i: number, all: any[]) => {
-    const plan = (Number(s.installmentAmount) || 0) * (Number(s.numberOfInstallments) || 0);
-    rows.push({
-      label: `Subscription${all.length > 1 ? ` #${i + 1}` : ''}`,
-      detail: `${money(s.installmentAmount)} x ${s.numberOfInstallments} installments${s.firstInstallmentDate ? `  |  from ${date(s.firstInstallmentDate)}` : ''}`,
-      amount: money(plan),
-    });
-  });
-  (order.credits || []).forEach((c: any, i: number) => {
-    rows.push({
-      label: `Credit #${i + 1}`,
-      detail: `Due ${date(c.dueDate)}  |  ${c.status}`,
-      amount: money(c.amount),
-      tone: c.status === 'Paid' ? '#059669' : c.status === 'Overdue' ? '#dc2626' : undefined,
-    });
-  });
+/** Company block printed on every receipt (env overrides for later changes). */
+export const RECEIPT_COMPANY = {
+  legalName: process.env.RECEIPT_COMPANY_NAME || 'Trivision Partners Private Limited',
+  address: process.env.RECEIPT_COMPANY_ADDRESS || 'H - 141, Sector 63, Noida, Gautam Budh Nagar, Uttar Pradesh - 201301',
+  phone: process.env.RECEIPT_COMPANY_PHONE || '9319427070',
+  email: process.env.RECEIPT_COMPANY_EMAIL || 'info@upskillab.com',
+  website: process.env.RECEIPT_COMPANY_WEBSITE || 'upskillab.com',
+  gstin: process.env.RECEIPT_COMPANY_GSTIN || '09AALCT2603A1ZP',
+};
 
-  const s = order.paymentSummary || {};
-  const finalFee = Number(order.finalFee) || 0;
-  const received = Number(s.actualReceivedRevenue ?? 0);
-  const due = Number(s.outstandingAmount ?? Math.max(0, finalFee - received));
-  return { rows, finalFee, received, due };
+const plain = (n: any) => {
+  const v = Math.round((Number(n) || 0) * 100) / 100;
+  return v.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+};
+
+const ONES = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+const TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+const twoDigits = (n: number) => (n < 20 ? ONES[n] : `${TENS[Math.floor(n / 10)]}${n % 10 ? ` ${ONES[n % 10]}` : ''}`);
+const threeDigits = (n: number) => {
+  const h = Math.floor(n / 100);
+  const r = n % 100;
+  return [h ? `${ONES[h]} Hundred` : '', r ? twoDigits(r) : ''].filter(Boolean).join(' ');
+};
+
+/** Indian system words: 38000 -> "Thirty Eight Thousand Rupees". */
+export function amountInWords(value: any): string {
+  const total = Math.round((Number(value) || 0) * 100) / 100;
+  let n = Math.floor(total);
+  const paise = Math.round((total - n) * 100);
+  if (n === 0 && paise === 0) return 'Zero Rupees';
+  const parts: string[] = [];
+  const crore = Math.floor(n / 10000000);
+  n %= 10000000;
+  const lakh = Math.floor(n / 100000);
+  n %= 100000;
+  const thousand = Math.floor(n / 1000);
+  n %= 1000;
+  if (crore) parts.push(`${crore > 99 ? amountInWords(crore).replace(/ Rupees$/, '') : twoDigits(crore)} Crore`);
+  if (lakh) parts.push(`${twoDigits(lakh)} Lakh`);
+  if (thousand) parts.push(`${twoDigits(thousand)} Thousand`);
+  if (n) parts.push(threeDigits(n));
+  let words = parts.join(' ').trim();
+  words = words ? `${words} Rupees` : '';
+  if (paise) words = `${words}${words ? ' and ' : ''}${twoDigits(paise)} Paise`;
+  return words;
 }
 
-/** Renders the invoice PDF. */
+export type ReceiptPayment = { date: any; reference: string; mode: string; amount: number };
+
+/** Every payment received on the order (loans with the loan amount, as on the order). */
+export function receiptPayments(order: any): ReceiptPayment[] {
+  const rows: ReceiptPayment[] = [];
+  for (const l of (order.lumpsumPayments || []) as any[]) {
+    if (l?.status === 'Failed' || l?.status === 'Refunded') continue;
+    const receipts = Array.isArray(l.receipts) ? l.receipts.filter((r: any) => Number(r?.amount) > 0) : [];
+    let counted = 0;
+    for (const r of receipts) {
+      counted += Number(r.amount) || 0;
+      rows.push({ date: r.receivedAt || l.paymentDate, reference: r.referenceId || l.transactionId || '', mode: l.paymentMode || 'Lumpsum', amount: Number(r.amount) || 0 });
+    }
+    const rest = (Number(l.amountReceived) || 0) - counted;
+    if (rest > 0.009) rows.push({ date: l.paymentDate, reference: l.transactionId || '', mode: l.paymentMode || 'Lumpsum', amount: rest });
+  }
+  for (const l of (order.loans || []) as any[]) {
+    if (l?.disbursementStatus === 'Cancelled' || !(Number(l.loanAmount) > 0)) continue;
+    rows.push({
+      date: l.disbursementDate || l.loanDate,
+      reference: l.partnerLoanReference || '',
+      mode: `${l.loanPartner?.name || 'Partner'} Loan`,
+      amount: Number(l.loanAmount) || 0,
+    });
+  }
+  for (const s of (order.subscriptions || []) as any[]) {
+    for (const p of (s.paymentHistory || []) as any[]) {
+      if (p?.status !== 'SUCCESS') continue;
+      rows.push({ date: p.paidAt, reference: p.gatewayPaymentId || '', mode: `Autopay${p.installmentNo ? ` #${p.installmentNo}` : ''}`, amount: Number(p.amount) || 0 });
+    }
+  }
+  for (const c of (order.credits || []) as any[]) {
+    if (c?.status !== 'Paid') continue;
+    rows.push({ date: c.paymentDate, reference: c.paymentReferenceId || '', mode: c.paymentMode || 'Credit', amount: Number(c.amount) || 0 });
+  }
+  // Older orders without the v2 structure.
+  if (!rows.length && order.lumpsumDetails?.totalReceived) {
+    rows.push({ date: order.lumpsumDetails.registrationDate || order.orderDate, reference: '', mode: 'Lumpsum', amount: Number(order.lumpsumDetails.totalReceived) || 0 });
+  }
+  if (!rows.length && order.loanDetails?.loanAmount) {
+    rows.push({ date: order.loanDetails.loanDate, reference: '', mode: 'Loan', amount: Number(order.loanDetails.loanAmount) || 0 });
+  }
+  return rows.sort((a, b) => new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime());
+}
+
+/** Totals used by the receipt and the email. */
+function breakdown(order: any) {
+  const payments = receiptPayments(order);
+  const received = Math.round(payments.reduce((s, p) => s + p.amount, 0) * 100) / 100;
+  const finalFee = Number(order.finalFee) || 0;
+  const discount = Number(order.discount) || 0;
+  const gstOn = !!order.GSTEnabled;
+  const totalFee = Math.round((finalFee + discount) * 100) / 100;
+  const due = Math.max(0, Math.round((finalFee - received) * 100) / 100);
+  // GST is included in what was paid: rate saved on the order (else derived from the amount, else 18%).
+  const gstAmount = Number(order.GSTAmount) || 0;
+  const preFee = finalFee - gstAmount;
+  const savedRate = Number(order.GSTPercentage);
+  const rate =
+    gstOn && Number.isFinite(savedRate) && savedRate > 0
+      ? savedRate
+      : gstOn && gstAmount > 0 && preFee > 0
+        ? Math.round((gstAmount / preFee) * 100)
+        : 18;
+  const preGst = gstOn ? Math.round(received / (1 + rate / 100)) : received;
+  const tax = gstOn ? Math.round((received - preGst) * 100) / 100 : 0;
+  return { payments, finalFee, totalFee, discount, received, due, gstOn, rate, preGst, tax };
+}
+
+/** Renders the fee receipt (no GST) / tax invoice (GST) PDF in the spreadsheet layout. */
 export function renderInvoicePdf(order: any): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: 'A4', margin: 40, info: { Title: `Invoice ${invoiceNumberFor(order)}`, Author: 'Upskillab' } });
+    const b = breakdown(order);
+    const title = b.gstOn ? 'Tax Invoice' : 'Receipt';
+    const receiptNo = order.receiptNo ? String(order.receiptNo) : order.invoiceNumber || invoiceNumberFor(order);
+    const doc = new PDFDocument({ size: 'A4', margin: 36, info: { Title: `${title} ${receiptNo}`, Author: RECEIPT_COMPANY.legalName } });
     const chunks: Buffer[] = [];
     doc.on('data', (c: Buffer) => chunks.push(c));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
 
     const L = 40;
-    const R = 555;
-    const W = R - L;
-    const { rows, finalFee, received, due } = breakdown(order);
-    const invNo = order.invoiceNumber || invoiceNumberFor(order);
+    const W = 515;
+    const R = L + W;
+    const ROW = 20;
+    doc.lineWidth(0.8).strokeColor('#000000');
 
-    /* header band */
-    doc.rect(0, 0, 595, 110).fill(BRAND);
+    /** Bordered cell with vertically centred text. */
+    const cell = (x: number, y: number, w: number, h: number, text: string, o: { align?: 'left' | 'center' | 'right'; bold?: boolean; size?: number; border?: boolean; color?: string } = {}) => {
+      if (o.border !== false) doc.rect(x, y, w, h).stroke();
+      const size = o.size || 9;
+      doc.font(o.bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size).fillColor(o.color || '#000000');
+      const pad = 4;
+      doc.text(String(text ?? ''), x + pad, y + (h - size) / 2 + 1, { width: w - pad * 2, align: o.align || 'left', lineBreak: false, ellipsis: true, height: size + 2 });
+    };
+
+    let y = 40;
+    // Title
+    cell(L, y, W, 22, title, { align: 'center', bold: true, size: 12 });
+    y += 22;
+
+    // Company block
+    const blockH = 112;
+    doc.rect(L, y, W, blockH).stroke();
     try {
-      doc.roundedRect(L, 25, 60, 60, 10).fill('#ffffff');
-      doc.image(UPSKILLAB_LOGO_PNG, L + 5, 30, { width: 50, height: 50 });
+      const lw = 150;
+      const lh = (lw * UPSKILLAB_WORDMARK_SIZE.height) / UPSKILLAB_WORDMARK_SIZE.width;
+      doc.image(UPSKILLAB_WORDMARK_PNG, L + (W - lw) / 2, y + 8, { width: lw, height: lh });
     } catch {
-      /* logo is decorative */
+      doc.font('Helvetica-Bold').fontSize(20).fillColor('#000').text('Upskillab', L, y + 14, { width: W, align: 'center' });
     }
-    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(22).text('UPSKILLAB', L + 75, 34);
-    doc.font('Helvetica').fontSize(10).fillColor('#ffedd5').text('Learn. Upskill. Grow.', L + 75, 62);
-    doc.font('Helvetica-Bold').fontSize(24).fillColor('#ffffff').text('INVOICE', L, 30, { width: W, align: 'right' });
-    doc.font('Helvetica').fontSize(9).fillColor('#ffedd5')
-      .text(`Invoice No: ${invNo}`, L, 62, { width: W, align: 'right' })
-      .text(`Invoice Date: ${date(order.approvedAt || new Date())}`, L, 75, { width: W, align: 'right' });
-
-    /* billed to / order details */
-    let y = 135;
-    const colW = (W - 15) / 2;
-    const panel = (x: number, title: string, lines: [string, string][]) => {
-      doc.roundedRect(x, y, colW, 118, 8).fillAndStroke(SOFT, LINE);
-      doc.fillColor(BRAND).font('Helvetica-Bold').fontSize(9).text(title.toUpperCase(), x + 12, y + 10, { characterSpacing: 0.8 });
-      let ly = y + 28;
-      for (const [k, v] of lines) {
-        doc.fillColor(MUTED).font('Helvetica').fontSize(8.5).text(k, x + 12, ly, { width: 80 });
-        doc.fillColor(INK).font('Helvetica-Bold').fontSize(9).text(v || '-', x + 92, ly, { width: colW - 104, ellipsis: true, height: 12 });
-        ly += 15;
-      }
-    };
-    panel(L, 'Billed to', [
-      ['Student', order.studentName],
-      ["Father's name", order.fatherName],
-      ['Mobile', order.mobile],
-      ['Email', order.email],
-      ['Address', [order.address, order.city, order.state].filter(Boolean).join(', ')],
-    ]);
-    panel(L + colW + 15, 'Order details', [
-      ['Order ID', String(order._id).slice(-10).toUpperCase()],
-      ['Order date', date(order.orderDate)],
-      ['Approved on', date(order.approvedAt)],
-      ['Counsellor', order.counsellorId?.name || order.counsellorName],
-      ['Status', due > 0.01 ? 'Partially paid' : 'Fully paid'],
-    ]);
-    y += 140;
-
-    /* table helper */
-    const table = (title: string, head: [string, string, string], body: Row[], footer?: Row[]) => {
-      if (y > 680) {
-        doc.addPage();
-        y = 50;
-      }
-      doc.fillColor(INK).font('Helvetica-Bold').fontSize(11).text(title, L, y);
-      y += 18;
-      doc.rect(L, y, W, 22).fill(INK);
-      doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(8.5);
-      doc.text(head[0].toUpperCase(), L + 10, y + 7, { width: 150 });
-      doc.text(head[1].toUpperCase(), L + 165, y + 7, { width: 250 });
-      doc.text(head[2].toUpperCase(), L, y + 7, { width: W - 10, align: 'right' });
-      y += 22;
-      body.forEach((r, i) => {
-        const h = 26;
-        if (y + h > 790) {
-          doc.addPage();
-          y = 50;
-        }
-        if (i % 2 === 1) doc.rect(L, y, W, h).fill(SOFT);
-        doc.fillColor(INK).font(r.bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(9).text(r.label, L + 10, y + 8, { width: 150, ellipsis: true, height: 12 });
-        doc.fillColor(MUTED).font('Helvetica').fontSize(8).text(r.detail || '', L + 165, y + 8, { width: 255, ellipsis: true, height: 12 });
-        doc.fillColor(r.tone || INK).font(r.bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(9).text(r.amount, L, y + 8, { width: W - 10, align: 'right' });
-        y += h;
-        doc.moveTo(L, y).lineTo(R, y).lineWidth(0.5).strokeColor(LINE).stroke();
-      });
-      (footer || []).forEach((r) => {
-        doc.fillColor(r.tone || INK).font('Helvetica-Bold').fontSize(10).text(r.label, L + 10, y + 8);
-        doc.text(r.amount, L, y + 8, { width: W - 10, align: 'right' });
-        y += 24;
-      });
-      y += 18;
-    };
-
-    const feeRows: Row[] = [
-      { label: order.courseName || 'Course', detail: order.courseDuration ? `Duration: ${order.courseDuration}` : '', amount: money(order.totalFee ?? finalFee) },
+    const lines: [string, boolean?][] = [
+      [RECEIPT_COMPANY.legalName],
+      [`Address :  ${RECEIPT_COMPANY.address}`],
+      [`Contact No. - ${RECEIPT_COMPANY.phone}  Email: ${RECEIPT_COMPANY.email}`],
     ];
-    if (Number(order.discount) > 0) feeRows.push({ label: 'Discount', amount: `- ${money(order.discount)}`, tone: '#dc2626' });
-    if (order.GSTEnabled && Number(order.GSTAmount) > 0) feeRows.push({ label: 'GST', amount: `+ ${money(order.GSTAmount)}` });
-    table('Course fee', ['Description', 'Details', 'Amount'], feeRows, [{ label: 'Final fee payable', amount: money(finalFee) }]);
-
-    if (rows.length) table('Payment breakdown', ['Source', 'Details', 'Amount'], rows);
-
-    /* summary box */
-    if (y > 700) {
-      doc.addPage();
-      y = 50;
+    let ly = y + 52;
+    for (const [t] of lines) {
+      doc.font('Helvetica').fontSize(9).fillColor('#000').text(t, L, ly, { width: W, align: 'center', lineBreak: false });
+      ly += 13;
     }
-    const bx = R - 230;
-    doc.roundedRect(bx, y, 230, 84, 8).fillAndStroke('#fff7ed', '#fed7aa');
-    const sum = (label: string, val: string, yy: number, color = INK, bold = false) => {
-      doc.fillColor(MUTED).font('Helvetica').fontSize(9).text(label, bx + 14, yy);
-      doc.fillColor(color).font(bold ? 'Helvetica-Bold' : 'Helvetica-Bold').fontSize(bold ? 12 : 10).text(val, bx, yy - (bold ? 1 : 0), { width: 216, align: 'right' });
+    doc.font('Helvetica').fontSize(9).fillColor('#000');
+    const webLabel = 'Website : ';
+    const webW = doc.widthOfString(webLabel) + doc.widthOfString(RECEIPT_COMPANY.website);
+    const wx = L + (W - webW) / 2;
+    doc.text(webLabel, wx, ly, { lineBreak: false });
+    doc.fillColor('#1155cc').text(RECEIPT_COMPANY.website, wx + doc.widthOfString(webLabel), ly, {
+      width: doc.widthOfString(RECEIPT_COMPANY.website) + 2,
+      lineBreak: false,
+      underline: true,
+      link: `https://${RECEIPT_COMPANY.website.replace(/^https?:\/\//, '')}`,
+    });
+    y += blockH;
+    cell(L, y, W, ROW, `GST: ${RECEIPT_COMPANY.gstin}`, { align: 'center' });
+    y += ROW;
+
+    // Receipt | no | Batch | batch | Date | date
+    const c6 = [70, 90, 60, 90, 70, 135];
+    const vals = ['Receipt', receiptNo, 'Batch', order.lms?.batchCode || order.batch || '-', 'Date', date(order.approvedAt || new Date())];
+    let x = L;
+    vals.forEach((v, i) => {
+      cell(x, y, c6[i], ROW, v, { align: i === 5 ? 'right' : 'left', bold: i % 2 === 0 });
+      x += c6[i];
+    });
+    y += ROW;
+
+    // Student (left) | fee (right)
+    const leftW = 330;
+    const rightW = W - leftW;
+    const studentRows: [string, string][] = [
+      ['Student Name:', order.studentName],
+      ['Contact Number:', order.mobile],
+      ['Email:', order.email],
+      ['Course:', order.courseName],
+    ];
+    doc.rect(L, y, leftW, ROW * 4).stroke();
+    doc.rect(L + leftW, y, rightW, ROW * 4).stroke();
+    studentRows.forEach(([k, v], i) => {
+      cell(L, y + i * ROW, 95, ROW, k, { border: false, size: 8.5 });
+      cell(L + 95, y + i * ROW, leftW - 95, ROW, v || '-', { border: false, size: 8.5 });
+    });
+    const feeRows: [string, string][] = [
+      ['Total Fee', plain(b.totalFee)],
+      ['Discount', plain(b.discount)],
+      ['Fee Due', plain(b.due)],
+    ];
+    feeRows.forEach(([k, v], i) => {
+      cell(L + leftW, y + i * ROW, rightW - 70, ROW, k, { border: false, align: 'right', size: 8.5 });
+      cell(R - 70, y + i * ROW, 70, ROW, v, { border: false, align: 'right', size: 8.5, bold: k === 'Total Fee' });
+    });
+    y += ROW * 4;
+
+    // Payment details
+    cell(L, y, W, ROW, 'Payment Details', { align: 'center', size: 9 });
+    y += ROW;
+    const cols = [95, 210, 120, 90];
+    const head = ['Date', 'Transaction ID', 'Mode of Payment', 'Amount'];
+    x = L;
+    head.forEach((h, i) => {
+      cell(x, y, cols[i], ROW, h, { align: 'center', bold: true });
+      x += cols[i];
+    });
+    y += ROW;
+    const ensure = (h: number) => {
+      if (y + h > 780) {
+        doc.addPage();
+        y = 40;
+      }
     };
-    sum('Final fee', money(finalFee), y + 12);
-    sum('Total received', money(received), y + 34, '#059669');
-    doc.moveTo(bx + 14, y + 53).lineTo(bx + 216, y + 53).strokeColor('#fed7aa').stroke();
-    sum('Balance due', money(due), y + 60, due > 0.01 ? BRAND : INK, true);
+    for (const p of b.payments) {
+      ensure(ROW);
+      const row = [date(p.date), p.reference || '', p.mode, plain(p.amount)];
+      x = L;
+      row.forEach((v, i) => {
+        cell(x, y, cols[i], ROW, v, { align: i === 0 || i === 2 ? 'center' : i === 3 ? 'right' : 'left' });
+        x += cols[i];
+      });
+      y += ROW;
+    }
+    if (!b.payments.length) {
+      cell(L, y, W, ROW, 'No payment received yet', { align: 'center', color: '#555555' });
+      y += ROW;
+    }
+    // total of the payments
+    ensure(ROW);
+    cell(L, y, cols[0], ROW, '');
+    cell(L + cols[0], y, cols[1] + cols[2], ROW, 'Total', { align: 'right', bold: true });
+    cell(R - cols[3], y, cols[3], ROW, plain(b.received), { align: 'right', bold: true });
+    y += ROW;
 
-    doc.fillColor(MUTED).font('Helvetica').fontSize(8.5)
-      .text(order.remarks ? `Remarks: ${order.remarks}` : '', L, y + 6, { width: bx - L - 20 });
-    y += 110;
+    // Tax block (GST) / total paid
+    const summary: [string, string][] = b.gstOn
+      ? [
+          ['Pre GST Amount', plain(b.preGst)],
+          ['GST', `${b.rate}%`],
+          ['Tax Amount', plain(b.tax)],
+          ['Total Paid', plain(b.received)],
+        ]
+      : [['Total Paid', plain(b.received)]];
+    ensure(ROW * summary.length);
+    const sumH = ROW * summary.length;
+    doc.rect(L, y, cols[0] + cols[1], sumH).stroke();
+    summary.forEach(([k, v], i) => {
+      cell(L + cols[0] + cols[1], y + i * ROW, cols[2], ROW, k, { align: 'center', bold: k === 'Total Paid' });
+      cell(R - cols[3], y + i * ROW, cols[3], ROW, v, { align: 'right', bold: k === 'Total Paid' });
+    });
+    y += sumH;
 
-    /* footer – drawn inside the bottom margin, so stop pdfkit adding pages */
-    doc.page.margins.bottom = 0;
-    doc.moveTo(L, 790).lineTo(R, 790).strokeColor(LINE).stroke();
-    doc.fillColor(MUTED).font('Helvetica').fontSize(8)
-      .text('This is a computer-generated invoice and does not require a signature.', L, 798, { width: W, align: 'center', lineBreak: false })
-      .text('Upskillab  |  www.upskillab.com', L, 810, { width: W, align: 'center', lineBreak: false });
+    // Paid amount in words
+    ensure(ROW * 2);
+    cell(L, y, 160, ROW, 'Paid Amount in Words', { size: 9 });
+    cell(L + 160, y, W - 160, ROW, amountInWords(b.received), { size: 8.5 });
+    y += ROW;
+    cell(L, y, W, ROW + 2, 'This is a system-generated receipt and does not require a signature.', { align: 'center', size: 9.5 });
+    y += ROW + 2;
 
+    if (order.remarks) {
+      doc.font('Helvetica').fontSize(7.5).fillColor('#555555').text(`Remarks: ${order.remarks}`, L, y + 8, { width: W });
+    }
     doc.end();
   });
 }
@@ -228,7 +341,28 @@ export class OrderInvoiceService {
       .lean();
   }
 
+  /** Sequential receipt number, given once per order. */
+  async ensureReceiptNo(orderId: string): Promise<number | undefined> {
+    const current: any = await this.orderModel.findById(orderId).select('receiptNo').lean();
+    if (!current) return undefined;
+    if (current.receiptNo) return current.receiptNo;
+    const res: any = await this.orderModel.db
+      .collection('ordercounters')
+      .findOneAndUpdate({ _id: 'receipt' as any }, { $inc: { seq: 1 } }, { upsert: true, returnDocument: 'after' });
+    const seq = (res?.value ?? res)?.seq || 1;
+    const updated: any = await this.orderModel
+      .findOneAndUpdate({ _id: orderId, receiptNo: { $exists: false } }, { $set: { receiptNo: seq } }, { new: true })
+      .select('receiptNo')
+      .lean();
+    if (updated?.receiptNo) return updated.receiptNo;
+    const again: any = await this.orderModel.findById(orderId).select('receiptNo').lean();
+    return again?.receiptNo;
+  }
+
   async pdf(orderId: string) {
+    const exists = await this.orderModel.exists({ _id: orderId });
+    if (!exists) return null;
+    await this.ensureReceiptNo(orderId).catch(() => undefined);
     const order: any = await this.load(orderId);
     if (!order) return null;
     return { order, buffer: await renderInvoicePdf(order) };
@@ -251,18 +385,22 @@ export class OrderInvoiceService {
       );
       if (!claimed) return;
 
+      await this.ensureReceiptNo(orderId).catch(() => undefined);
       const order: any = await this.load(orderId);
       const buffer = await renderInvoicePdf(order);
-      const filename = `Upskillab-Invoice-${order.invoiceNumber}.pdf`;
+      const docName = order.GSTEnabled ? 'Tax-Invoice' : 'Fee-Receipt';
+      const filename = `Upskillab-${docName}-${order.receiptNo || order.invoiceNumber}.pdf`;
       const attachments = [{ filename, content: buffer, contentType: 'application/pdf' }];
       const from = process.env.ORDER_MAIL_FROM || undefined;
-      const { finalFee, received, due } = breakdown(order);
+      const { finalFee, received, due, gstOn } = breakdown(order);
+      const docLabel = gstOn ? 'Tax Invoice' : 'Fee Receipt';
+      const refNo = order.receiptNo ? `No. ${order.receiptNo}` : order.invoiceNumber;
 
       const html = (greeting: string, intro: string) => `
       <div style="font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;color:#0f172a">
         <div style="background:#f97316;padding:20px 24px;border-radius:12px 12px 0 0">
-          <h2 style="margin:0;color:#fff;font-size:20px">Upskillab – Fee Invoice</h2>
-          <p style="margin:4px 0 0;color:#ffedd5;font-size:13px">Invoice ${esc(order.invoiceNumber)}</p>
+          <h2 style="margin:0;color:#fff;font-size:20px">Upskillab – ${docLabel}</h2>
+          <p style="margin:4px 0 0;color:#ffedd5;font-size:13px">${docLabel} ${esc(refNo)}</p>
         </div>
         <div style="border:1px solid #e2e8f0;border-top:0;padding:24px;border-radius:0 0 12px 12px">
           <p>${greeting}</p>
@@ -270,12 +408,12 @@ export class OrderInvoiceService {
           <table style="width:100%;border-collapse:collapse;font-size:14px;margin:16px 0">
             <tr><td style="padding:8px;border-bottom:1px solid #e2e8f0;color:#64748b">Student</td><td style="padding:8px;border-bottom:1px solid #e2e8f0;text-align:right"><b>${esc(order.studentName)}</b></td></tr>
             <tr><td style="padding:8px;border-bottom:1px solid #e2e8f0;color:#64748b">Course</td><td style="padding:8px;border-bottom:1px solid #e2e8f0;text-align:right">${esc(order.courseName)}</td></tr>
-            <tr><td style="padding:8px;border-bottom:1px solid #e2e8f0;color:#64748b">Final fee</td><td style="padding:8px;border-bottom:1px solid #e2e8f0;text-align:right">${esc(money(finalFee))}</td></tr>
-            <tr><td style="padding:8px;border-bottom:1px solid #e2e8f0;color:#64748b">Received</td><td style="padding:8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#059669"><b>${esc(money(received))}</b></td></tr>
-            <tr><td style="padding:8px;color:#64748b">Balance due</td><td style="padding:8px;text-align:right;color:#f97316"><b>${esc(money(due))}</b></td></tr>
+            <tr><td style="padding:8px;border-bottom:1px solid #e2e8f0;color:#64748b">Total fee payable</td><td style="padding:8px;border-bottom:1px solid #e2e8f0;text-align:right">${esc(money(finalFee))}</td></tr>
+            <tr><td style="padding:8px;border-bottom:1px solid #e2e8f0;color:#64748b">Amount paid</td><td style="padding:8px;border-bottom:1px solid #e2e8f0;text-align:right;color:#059669"><b>${esc(money(received))}</b></td></tr>
+            <tr><td style="padding:8px;color:#64748b">Balance outstanding</td><td style="padding:8px;text-align:right;color:#f97316"><b>${esc(money(due))}</b></td></tr>
           </table>
-          <p style="font-size:13px;color:#475569">The detailed invoice is attached as a PDF.</p>
-          <p>Regards,<br/>Team Upskillab</p>
+          <p style="font-size:13px;color:#475569">Your ${docLabel.toLowerCase()} is attached as a PDF for your records. For any query about your fee or enrolment, simply reply to this email or call us at ${esc(RECEIPT_COMPANY.phone)}.</p>
+          <p>Warm regards,<br/>Admissions Team, Upskillab<br/><span style="color:#64748b;font-size:12px">${esc(RECEIPT_COMPANY.legalName)}</span></p>
         </div>
       </div>`;
 
@@ -284,8 +422,11 @@ export class OrderInvoiceService {
         sends.push(
           this.email.sendMail(
             order.email,
-            `Your Upskillab invoice ${order.invoiceNumber}`,
-            html(`Dear ${esc(order.studentName)},`, `Thank you for enrolling in <b>${esc(order.courseName)}</b>. Your order has been confirmed. Please find your invoice attached.`),
+            `Welcome to Upskillab – your ${docLabel.toLowerCase()} for ${order.courseName || 'your course'}`,
+            html(
+              `Dear ${esc(order.studentName)},`,
+              `Thank you for choosing Upskillab. We are pleased to confirm your enrolment in <b>${esc(order.courseName)}</b>. Here is a summary of your fee account:`,
+            ),
             { from, attachments },
           ),
         );
@@ -295,8 +436,11 @@ export class OrderInvoiceService {
         sends.push(
           this.email.sendMail(
             bda.email,
-            `Order approved – ${order.studentName} (${order.invoiceNumber})`,
-            html(`Hi ${esc(bda.name)},`, `The order of <b>${esc(order.studentName)}</b> has been approved. A copy of the invoice sent to the student is attached.`),
+            `Order approved – ${order.studentName} (${refNo})`,
+            html(
+              `Hi ${esc(bda.name)},`,
+              `The order for <b>${esc(order.studentName)}</b> has received final approval. The ${docLabel.toLowerCase()} below has been emailed to the student; a copy is attached for your records.`,
+            ),
             { from, attachments },
           ),
         );

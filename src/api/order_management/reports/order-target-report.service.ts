@@ -4,8 +4,11 @@ import { Model, Types } from 'mongoose';
 import {
   LoanDisbursementStatus,
   Order,
+  OrderApprovalStatus,
+  OrderPunchedFor,
   OrderStatus,
   OrderType,
+  deriveApprovalStatus,
 } from 'src/schema/order_Management/order.schema';
 import { Target } from 'src/schema/target.schema';
 import { Profile } from 'src/schema/profile.schema';
@@ -19,6 +22,7 @@ import { isAdminUser } from 'src/common/utils/has-permission.util';
 import {
   LUMPSUM_EXCLUDED_STATUSES,
   calculateActualRevenue,
+  calculateReceivedAmounts,
   getBusinessTimezone,
   isV2Order,
   startOfDayInTimezone,
@@ -30,8 +34,7 @@ const ALL_STATUSES = ['active', 'inactive', 'probation', 'resigned'];
 
 /**
  * Level-wise monthly order report (the "Team <senior>" sheet), shown the same
- * way as the other level-wise reports. Counts come from the Leads section,
- * money from approved orders only.
+ * way as the other level-wise reports (rebuilt 2026-12-20).
  *
  *  level     - rows are the active employees whose role has this level.
  *  team      - each row is the person + everyone under them combined
@@ -39,11 +42,24 @@ const ALL_STATUSES = ['active', 'inactive', 'probation', 'resigned'];
  *              its direct team with the same columns.
  *  parentId  - rows are the direct reports of this person.
  *
- *  Registration   - leads first moved to "Registration Done" this month (by
- *                   this person) that had not reached "Admission Done" by the
- *                   end of the month (those count only as admissions).
- *  Adm Done       - leads first moved to "Admission Done" this month.
- *  Monthly Target - Targets -> revenue for the month.
+ *  Reg            - registration orders of the month (registration date in the month),
+ *                   unless admitted in the same month (then it is only an Adm).
+ *  Adm            - admission orders of the month (admission date in the month).
+ *                   Both count approved and not-yet-approved orders; rejected are out.
+ *  Target         - Targets -> revenue for the month.
+ *
+ *  MOM 2026-12-19 columns (money: loans count with the LOAN amount once disbursed;
+ *  the partner's cut is shown as Subvention instead of being "unrealised"):
+ *  Booked           - fee of every order punched in the month, approved or not
+ *                     (rejected / cancelled excluded).
+ *  Realised (Pending Approval) - money received on orders not approved yet.
+ *  Till Date Realised In Last Month - money received this month on last month's admissions.
+ *  Realised (Incl. Last Month)  - money received on approved orders (this month's
+ *                     admissions + registrations + last month's admissions).
+ *  Subvention       - loan amount - disbursed amount on those loans.
+ *  Unrealised       - fee - everything received (gross) on this month's orders.
+ *  Net Realised     - Realised (Incl.) - Subvention; Achievement % = Net / Target.
+ *  Orders punched in the company's name are kept out of the people rows (shown as company totals).
  *  Every approved order counts, whatever its payment status (Fully / Partially Paid).
  *  Booked         - full final fee of the approved orders of the month: registrations
  *                   (registration date in the month, not admitted the same month) and
@@ -75,34 +91,27 @@ export class OrderTargetReportService {
 
   async report(query: any, user: any) {
     const ctx = await this.prepare(query, user);
-    const { base, roots, membersOf, teamSizeOf, perOrder, perLead, targets } = ctx;
-    if (!roots.length) return { ...base, rows: [], totals: totalsOf([]) };
+    const { base, roots, membersOf, teamSizeOf, perOrder, targets } = ctx;
+    if (!roots.length) return { ...base, rows: [], totals: totalsOf([]), company: null };
 
     // Per-person numbers.
     const own = new Map<string, any>();
     const ownRow = (userId: string) => {
       let r = own.get(userId);
       if (!r) {
-        r = { registrations: 0, admissions: 0, target: 0, booked: 0, lastMonthRealised: 0, realised: 0, unrealised: 0, regRevenue: 0 };
+        r = blankMetrics();
         own.set(userId, r);
       }
       return r;
     };
     for (const t of targets) ownRow(String(t.userId)).target += toMoney(t?.targets?.revenue);
-    // Registration / Adm Done = leads moved to those stages (Leads section).
-    for (const l of perLead) {
-      const r = ownRow(l.userId);
-      if (l.kind === 'registration') r.registrations += 1;
-      else r.admissions += 1;
-    }
-    // Money = approved orders (any payment status).
+    // Reg / Adm = this month's registration / admission orders (approved or not;
+    // rejected ones are out). Money per the column rules (see the file header).
     for (const o of perOrder) {
       const r = ownRow(o.counsellorId);
-      r.booked += o.booked;
-      r.realised += o.realised;
-      r.unrealised += o.unrealised;
-      r.regRevenue += o.regRevenue;
-      r.lastMonthRealised += o.lastMonthRealised;
+      if (o.kind === 'registration') r.registrations += 1;
+      else if (o.kind === 'admission') r.admissions += 1;
+      for (const k of MONEY_KEYS) r[k] += o[k];
     }
 
     /* ---------------- reporting senior (team name) + role ---------------- */
@@ -135,7 +144,7 @@ export class OrderTargetReportService {
       .map((u: any) => {
         const id = String(u._id);
         const members = membersOf.get(id) || [id];
-        const sum = { registrations: 0, admissions: 0, target: 0, booked: 0, lastMonthRealised: 0, realised: 0, unrealised: 0, regRevenue: 0 };
+        const sum: any = blankMetrics();
         let active = false;
         for (const mId of members) {
           const r = own.get(mId);
@@ -144,11 +153,7 @@ export class OrderTargetReportService {
           sum.registrations += r.registrations;
           sum.admissions += r.admissions;
           sum.target += r.target;
-          sum.booked += r.booked;
-          sum.lastMonthRealised += r.lastMonthRealised;
-          sum.realised += r.realised;
-          sum.unrealised += r.unrealised;
-          sum.regRevenue += r.regRevenue;
+          for (const k of MONEY_KEYS) sum[k] += r[k];
         }
         const target = toMoney(sum.target);
         // Realised already holds every kind: admissions, registrations, last month's.
@@ -172,11 +177,14 @@ export class OrderTargetReportService {
           admissions: sum.admissions,
           target,
           booked: toMoney(sum.booked),
+          pendingRealised: toMoney(sum.pendingRealised),
           lastMonthRealised: toMoney(sum.lastMonthRealised),
           realised,
+          subvention: toMoney(sum.subvention),
           unrealised: toMoney(sum.unrealised),
+          netRealised: toMoney(sum.netRealised),
           regRevenue: toMoney(sum.regRevenue),
-          achievementPct: target > 0 ? round2((realised / target) * 100) : null,
+          achievementPct: target > 0 ? round2((toMoney(sum.netRealised) / target) * 100) : null,
         };
       })
       // Leavers in a team list only when they still have numbers this month.
@@ -186,7 +194,8 @@ export class OrderTargetReportService {
           a.teamName.localeCompare(b.teamName) || b.realised - a.realised || b.booked - a.booked || a.name.localeCompare(b.name),
       );
 
-    return { ...base, rows, totals: totalsOf(rows) };
+    const company = ctx.companyOrders.length ? sumOrders(ctx.companyOrders) : null;
+    return { ...base, rows, totals: totalsOf(rows), company };
   }
 
   /** Scope, rows, members and the classified approved orders of the month. */
@@ -273,13 +282,11 @@ export class OrderTargetReportService {
             .find({
               counsellorId: { $in: [...allIds, ...objectIds] },
               status: { $ne: OrderStatus.CANCELLED },
+              // Booked revenue counts orders before approval too (MOM point 14);
+              // rejected orders are out.
+              approvalStatus: { $ne: OrderApprovalStatus.REJECTED },
+              ...ctxFilters(query),
               $and: [
-                {
-                  $or: [
-                    { Approved: true },
-                    { 'registrationApproval.approved': true },
-                  ],
-                },
                 {
                   $or: [
                     { orderDate: { $gte: prevStart, $lt: end } },
@@ -290,7 +297,7 @@ export class OrderTargetReportService {
               ],
             })
             .select(
-              'counsellorId counsellorName studentName email mobile courseName leadId orderType orderDate registrationDate registrationAmount admissionDate finalFee status Approved registrationApproval approvedAt paymentSchemaVersion paymentMode lumpsumPayments loans subscriptions credits lumpsumDetails loanDetails subscriptionDetails',
+              'counsellorId counsellorName createdByName punchedFor studentName email mobile courseName courseDuration courseVertical totalFee discount GSTEnabled GSTAmount GSTPercentage leadId orderType orderDate registrationDate registrationAmount admissionDate finalFee status Approved managerApproved approvalStatus registrationApproval approvedAt paymentSchemaVersion paymentMode paymentModes lumpsumPayments loans subscriptions credits lumpsumDetails loanDetails subscriptionDetails',
             )
             .lean()
         : [],
@@ -302,155 +309,123 @@ export class OrderTargetReportService {
     const inMonth = (d?: Date | null) => !!d && d >= start && d < end;
     const inPrev = (d?: Date | null) => !!d && d >= prevStart && d < start;
     const EPOCH = new Date(0);
+    const FOREVER = new Date(8640000000000000);
 
     // Every order that shows in a number, with its amounts.
     const perOrder: ReportOrder[] = [];
+    const companyOrders: ReportOrder[] = [];
     for (const o of orders as any[]) {
       const isRegistration = o.orderType === OrderType.REGISTRATION;
       const hasRegStage = isRegistration || !!o.registrationDate;
+      const approval = deriveApprovalStatus(o);
+      // Approved = admin approved (a converted registration keeps its earlier approval for the registration part).
       const regApproved = isRegistration ? !!o.Approved : !!o.registrationApproval?.approved || !!o.Approved;
       const admApproved = !isRegistration && !!o.Approved;
       const regDate = hasRegStage ? asDate(o.registrationDate) || asDate(o.orderDate) : null;
       const admDate = isRegistration ? null : asDate(o.admissionDate) || asDate(o.orderDate);
-      const admittedThisMonth = admApproved && inMonth(admDate);
-      const totalReceived = toMoney(calculateActualRevenue(o).total);
+      const admittedThisMonth = !isRegistration && inMonth(admDate);
+      const v2 = isV2Order(o);
+      const all = v2 ? moneyBetween(o, EPOCH, FOREVER) : legacyMoney(o);
+      const totalReceived = all.gross;
+      const fee = toMoney(o.finalFee);
       const common = {
         orderId: String(o._id),
         counsellorId: String(o.counsellorId),
         counsellorName: o.counsellorName || '',
+        createdByName: o.createdByName || '',
+        punchedFor: o.punchedFor || OrderPunchedFor.SELF,
         studentName: o.studentName || '',
         email: o.email || '',
         mobile: o.mobile || '',
         courseName: o.courseName || '',
         leadId: o.leadId ?? null,
         orderType: isRegistration ? 'Registration' : 'Admission',
+        orderDate: asDate(o.orderDate),
         registrationDate: regDate,
         admissionDate: admDate,
-        finalFee: toMoney(o.finalFee),
+        finalFee: fee,
         registrationAmount: toMoney(o.registrationAmount),
         totalReceived,
+        totalSubvention: all.subvention,
         paymentStatus: o.status,
+        approvalStatus: approval,
+        paymentModes: o.paymentModes || (o.paymentMode ? [o.paymentMode] : []),
+        // same columns as the Orders page table
+        courseDuration: o.courseDuration ?? null,
+        totalFee: toMoney(o.totalFee),
+        discount: toMoney(o.discount),
+        GSTAmount: o.GSTEnabled ? toMoney(o.GSTAmount) : 0,
+        GSTPercentage: o.GSTEnabled ? Number(o.GSTPercentage) || 0 : 0,
+        managerApproved: !!(o.managerApproved || o.Approved),
+        adminApproved: !!o.Approved,
+      };
+      const unrealised = toMoney(Math.max(0, fee - totalReceived));
+      const push = (row: Omit<ReportOrder, keyof typeof common | 'approved'>, approved: boolean) => {
+        const money = { ...row };
+        if (!approved) {
+          // not approved yet: money is "Realised (Pending Approval)" only
+          money.pendingRealised = toMoney(money.realised);
+          money.realised = 0;
+          money.lastMonthRealised = 0;
+          money.regRevenue = 0;
+          money.subvention = 0;
+          money.netRealised = 0;
+        } else {
+          money.pendingRealised = 0;
+          money.netRealised = toMoney(money.realised - money.subvention);
+        }
+        const entry = { ...common, ...money, approved } as ReportOrder;
+        (common.punchedFor === OrderPunchedFor.COMPANY ? companyOrders : perOrder).push(entry);
       };
 
-      const fee = toMoney(o.finalFee);
-      const unrealised = toMoney(Math.max(0, fee - totalReceived));
-      // An approved registration books the order: its full fee is Booked and
-      // whatever has been received on it (0, the registration amount or more)
-      // is Realised. The payment status (Fully / Partially Paid) is not checked.
-      const registrationCounted = regApproved && inMonth(regDate) && !admittedThisMonth;
-      if (registrationCounted) {
-        // Money received up to the end of the month (till today for this month);
-        // later payments count in the month they come in.
-        const got = isV2Order(o) ? receivedBetween(o, EPOCH, collectedUntil) : totalReceived;
-        perOrder.push({ ...common, kind: 'registration', booked: fee, realised: got, unrealised, regRevenue: got, lastMonthRealised: 0, receivedBefore: 0 });
+      // Registration of this month (not admitted the same month): the full fee is
+      // booked; whatever was received on it up to the month end is realised.
+      if (hasRegStage && inMonth(regDate) && !admittedThisMonth) {
+        const got = v2 ? moneyBetween(o, EPOCH, collectedUntil) : all;
+        push(
+          { kind: 'registration', booked: fee, realised: got.gross, subvention: got.subvention, unrealised, regRevenue: got.gross, lastMonthRealised: 0, receivedBefore: 0, pendingRealised: 0, netRealised: 0, sources: got.sources },
+          regApproved,
+        );
       }
       if (admittedThisMonth) {
-        const receivedBefore = isV2Order(o) ? receivedBetween(o, EPOCH, start) : 0;
-        const realised = toMoney(Math.max(0, totalReceived - receivedBefore));
-        // Already booked as an approved registration in an earlier month: the fee
-        // is not booked a second time (its money of this month is still realised).
-        const bookedEarlier = hasRegStage && regApproved && !!regDate && regDate < start;
-        perOrder.push({
-          ...common,
-          kind: 'admission',
-          booked: bookedEarlier ? 0 : fee,
-          realised,
-          receivedBefore,
-          unrealised,
-          regRevenue: 0,
-          lastMonthRealised: 0,
-        });
-      } else if (admApproved && inPrev(admDate)) {
-        const got = receivedBetween(o, start, collectedUntil);
-        // Collected this month, so it is realised revenue of the month too.
-        perOrder.push({ ...common, kind: 'lastMonth', booked: 0, realised: got, unrealised: 0, regRevenue: 0, lastMonthRealised: got, receivedBefore: 0 });
+        // Only the registration amount of an earlier month was realised before;
+        // every other payment (also a lumpsum top-up dated on the registration
+        // day) is realised in the admission month.
+        const regEarlier = hasRegStage && !!regDate && regDate < start;
+        // Every payment received on the admission so far (lumpsum + loan + ...).
+        const got = all;
+        const before = regEarlier ? Math.min(toMoney(o.registrationAmount), v2 ? moneyBetween(o, EPOCH, start).gross : 0) : 0;
+        const realised = toMoney(Math.max(0, got.gross - before));
+        push(
+          {
+            kind: 'admission',
+            // a registration booked in an earlier month is not booked again
+            booked: regEarlier ? 0 : fee,
+            realised,
+            subvention: got.subvention,
+            receivedBefore: toMoney(before),
+            unrealised,
+            regRevenue: 0,
+            lastMonthRealised: 0,
+            pendingRealised: 0,
+            netRealised: 0,
+            // the registration received earlier came out of the lumpsum
+            sources: { ...got.sources, lumpsum: toMoney(Math.max(0, got.sources.lumpsum - before)) },
+          },
+          admApproved,
+        );
+      } else if (!isRegistration && inPrev(admDate)) {
+        const got = moneyBetween(o, start, collectedUntil);
+        if (got.gross > 0) {
+          push(
+            { kind: 'lastMonth', booked: 0, realised: got.gross, subvention: got.subvention, unrealised: 0, regRevenue: 0, lastMonthRealised: got.gross, receivedBefore: 0, pendingRealised: 0, netRealised: 0, sources: got.sources },
+            admApproved,
+          );
+        }
       }
     }
 
-    const perLead = await this.stageLeads(allIds, objectIds, start, end);
-
-    return { base, roots, membersOf, teamSizeOf, perOrder, perLead, targets: targets as any[], allIds };
-  }
-
-  /**
-   * Leads moved to "Registration Done" / "Admission Done" this month (Leads
-   * section stage history), credited to the person who moved them.
-   *  - A lead counts once per stage: its first move to that stage.
-   *  - A lead that reached Admission Done by the end of the month is not a
-   *    registration of this month (it shows only as an admission).
-   */
-  private async stageLeads(allIds: string[], objectIds: Types.ObjectId[], start: Date, end: Date): Promise<ReportLead[]> {
-    if (!allIds.length || !this.stageHistoryModel) return [];
-    const STAGES = [REG_STAGE, ADM_STAGE];
-    const leadIds: any[] = await this.stageHistoryModel.distinct('leadId', {
-      stageName: { $in: STAGES },
-      changedAt: { $gte: start, $lt: end },
-      userId: { $in: objectIds },
-    } as any);
-    if (!leadIds.length) return [];
-
-    const history: any[] = await this.stageHistoryModel
-      .find({ leadId: { $in: leadIds }, stageName: { $in: STAGES }, changedAt: { $lt: end } } as any)
-      .select('leadId stageName userId changedAt')
-      .sort({ changedAt: 1 })
-      .lean();
-    const first = new Map<string, { reg?: any; adm?: any }>();
-    for (const h of history) {
-      const key = String(h.leadId);
-      const f = first.get(key) || {};
-      if (h.stageName === REG_STAGE && !f.reg) f.reg = h;
-      if (h.stageName === ADM_STAGE && !f.adm) f.adm = h;
-      first.set(key, f);
-    }
-
-    const inMonth = (d?: Date) => !!d && d >= start && d < end;
-    const scope = new Set(allIds);
-    const picked: { leadId: string; kind: 'registration' | 'admission'; userId: string; changedAt: Date }[] = [];
-    for (const [leadId, f] of first) {
-      if (f.adm && inMonth(f.adm.changedAt)) {
-        if (scope.has(String(f.adm.userId))) picked.push({ leadId, kind: 'admission', userId: String(f.adm.userId), changedAt: f.adm.changedAt });
-      } else if (!f.adm && f.reg && inMonth(f.reg.changedAt) && scope.has(String(f.reg.userId))) {
-        picked.push({ leadId, kind: 'registration', userId: String(f.reg.userId), changedAt: f.reg.changedAt });
-      }
-    }
-    if (!picked.length) return [];
-
-    const leads: any[] = await this.leadModel
-      .find({ _id: { $in: picked.map((p) => new Types.ObjectId(p.leadId)) } })
-      .select('leadId name phone email city state source assignedTo stageId status')
-      .lean();
-    const leadById = new Map(leads.map((l) => [String(l._id), l]));
-    const stageIds = [...new Set(leads.map((l) => (l.stageId ? String(l.stageId) : '')).filter(Boolean))];
-    const userIds = [...new Set([...picked.map((p) => p.userId), ...leads.map((l) => (l.assignedTo ? String(l.assignedTo) : ''))].filter(Boolean))];
-    const [stages, users] = await Promise.all([
-      this.leadStageModel.find({ _id: { $in: stageIds.map((id) => new Types.ObjectId(id)) } }).select('_id name').lean(),
-      this.userModel.find({ _id: { $in: userIds.filter(Types.ObjectId.isValid).map((id) => new Types.ObjectId(id)) } }).select('_id name').lean(),
-    ]);
-    const stageName = new Map((stages as any[]).map((s) => [String(s._id), s.name]));
-    const userName = new Map((users as any[]).map((u) => [String(u._id), u.name]));
-
-    return picked
-      .filter((p) => leadById.has(p.leadId))
-      .map((p) => {
-        const l = leadById.get(p.leadId);
-        return {
-          id: p.leadId,
-          leadId: l.leadId ?? null,
-          name: l.name || '',
-          phone: l.phone || '',
-          email: l.email || '',
-          city: l.city || '',
-          state: l.state || '',
-          source: l.source || '',
-          kind: p.kind,
-          userId: p.userId,
-          movedBy: userName.get(p.userId) || '',
-          assignedTo: l.assignedTo ? userName.get(String(l.assignedTo)) || '' : '',
-          stageDate: p.changedAt,
-          currentStage: l.stageId ? stageName.get(String(l.stageId)) || '' : '',
-          status: l.status || '',
-        };
-      });
+    return { base, roots, membersOf, teamSizeOf, perOrder, companyOrders, targets: targets as any[], allIds };
   }
 
   /**
@@ -475,9 +450,6 @@ export class OrderTargetReportService {
         const db = (b.admissionDate || b.registrationDate)?.getTime() || 0;
         return db - da;
       });
-    const leads = ctx.perLead
-      .filter((l) => idSet.has(l.userId))
-      .sort((a, b) => b.stageDate.getTime() - a.stageDate.getTime());
     const target = toMoney(
       ctx.targets.filter((t) => idSet.has(String(t.userId))).reduce((s, t) => s + toMoney(t?.targets?.revenue), 0),
     );
@@ -485,25 +457,40 @@ export class OrderTargetReportService {
     const realised = sum('realised');
     const regRevenue = sum('regRevenue');
     const lastMonthRealised = sum('lastMonthRealised');
+    const netRealised = sum('netRealised');
+    // Realised (approved orders) by where the money came from.
+    const realisedSources = noSources();
+    for (const o of orders) {
+      if (!o.approved) continue;
+      for (const k of Object.keys(realisedSources) as (keyof MoneySources)[]) realisedSources[k] += Number(o.sources?.[k]) || 0;
+    }
+    (Object.keys(realisedSources) as (keyof MoneySources)[]).forEach((k) => (realisedSources[k] = toMoney(realisedSources[k])));
     return {
       ...ctx.base,
       userId: userId || null,
       orders,
-      leads,
+      companyOrders: userId ? [] : ctx.companyOrders,
+      leads: [],
       summary: {
-        registrations: leads.filter((l) => l.kind === 'registration').length,
-        admissions: leads.filter((l) => l.kind === 'admission').length,
+        registrations: orders.filter((o) => o.kind === 'registration').length,
+        admissions: orders.filter((o) => o.kind === 'admission').length,
         target,
         booked: sum('booked'),
-        /** everything realised this month: admissions + registrations + last month's */
+        pendingRealised: sum('pendingRealised'),
+        /** realised on approved orders: admissions + registrations + last month's */
         realised,
         /** realised on this month's admissions only */
         admissionRealised: toMoney(realised - regRevenue - lastMonthRealised),
         receivedBefore: sum('receivedBefore'),
+        subvention: sum('subvention'),
         unrealised: sum('unrealised'),
+        netRealised,
         regRevenue,
         lastMonthRealised,
-        achievementPct: target > 0 ? round2((realised / target) * 100) : null,
+        achievementPct: target > 0 ? round2((netRealised / target) * 100) : null,
+        realisedSources,
+        approvedOrders: orders.filter((o) => o.approved).length,
+        pendingOrders: orders.filter((o) => !o.approved).length,
       },
     };
   }
@@ -572,83 +559,120 @@ const monthKeyOf = (year: number, month: number) => {
 const monthLabel = (key: string) =>
   new Date(`${key}-01T00:00:00.000Z`).toLocaleString('en-US', { month: 'short', year: '2-digit', timeZone: 'UTC' });
 
+/** Where the money came from (gross: a disbursed loan at its full loan amount). */
+export type MoneySources = { lumpsum: number; loan: number; subscription: number; credit: number };
+type Money = { gross: number; net: number; subvention: number; sources: MoneySources };
+const noSources = (): MoneySources => ({ lumpsum: 0, loan: 0, subscription: 0, credit: 0 });
+
 /**
- * Money received on an order between two instants: lumpsum receipts, loan
- * disbursements, successful subscription payments and paid credits.
+ * Money received on an order between two instants: lumpsum receipts, loans
+ * (gross = loan amount once disbursed, net = disbursed amount, subvention = the
+ * difference), successful subscription payments and paid credits.
+ * A lumpsum entry whose receipts add up to less than its received amount (older
+ * data) gets the rest on its payment date.
  */
-function receivedBetween(order: any, from: Date, to: Date): number {
-  if (!isV2Order(order)) return 0;
+function moneyBetween(order: any, from: Date, to: Date): Money {
+  if (!isV2Order(order)) return { gross: 0, net: 0, subvention: 0, sources: noSources() };
   const inRange = (v: any) => {
     const d = asDate(v);
     return !!d && d >= from && d < to;
   };
-  let total = 0;
+  let gross = 0;
+  let subvention = 0;
+  const src = noSources();
   for (const e of order.lumpsumPayments || []) {
     if (LUMPSUM_EXCLUDED_STATUSES.includes(e?.status)) continue;
     const receipts = Array.isArray(e?.receipts) ? e.receipts : [];
-    if (receipts.length) {
-      for (const r of receipts) if (inRange(r?.receivedAt)) total += toMoney(r?.amount);
-    } else if (inRange(e?.paymentDate)) {
-      total += toMoney(e?.amountReceived);
+    let counted = 0;
+    for (const r of receipts) {
+      counted += toMoney(r?.amount);
+      if (inRange(r?.receivedAt || e?.paymentDate || e?.createdAt)) src.lumpsum += toMoney(r?.amount);
     }
+    const rest = toMoney(toMoney(e?.amountReceived) - counted);
+    if (rest > 0.009 && inRange(e?.paymentDate || e?.createdAt)) src.lumpsum += rest;
   }
   for (const l of order.loans || []) {
     if (l?.disbursementStatus === LoanDisbursementStatus.CANCELLED) continue;
-    if (toMoney(l?.disbursementAmount) > 0 && inRange(l?.disbursementDate || l?.loanDate)) {
-      total += toMoney(l.disbursementAmount);
+    const disbursed = toMoney(l?.disbursementAmount);
+    if (disbursed > 0 && inRange(l?.disbursementDate || l?.loanDate)) {
+      const loanAmount = Math.max(toMoney(l?.loanAmount), disbursed);
+      src.loan += loanAmount;
+      subvention += toMoney(loanAmount - disbursed);
     }
   }
   for (const s of order.subscriptions || []) {
     for (const p of s?.paymentHistory || []) {
-      if (p?.status === 'SUCCESS' && inRange(p?.paidAt)) total += toMoney(p?.amount);
+      if (p?.status === 'SUCCESS' && inRange(p?.paidAt)) src.subscription += toMoney(p?.amount);
     }
   }
   for (const c of order.credits || []) {
-    if (c?.status === 'Paid' && inRange(c?.paymentDate)) total += toMoney(c?.amount);
+    if (c?.status === 'Paid' && inRange(c?.paymentDate)) src.credit += toMoney(c?.amount);
   }
-  return toMoney(total);
+  (Object.keys(src) as (keyof MoneySources)[]).forEach((k) => (src[k] = toMoney(src[k])));
+  gross = toMoney(src.lumpsum + src.loan + src.subscription + src.credit);
+  subvention = toMoney(subvention);
+  return { gross, net: toMoney(gross - subvention), subvention, sources: src };
+}
+
+/** Older (non-v2) orders: everything received so far. */
+function legacyMoney(order: any): Money {
+  const received = calculateReceivedAmounts(order);
+  const revenue = calculateActualRevenue(order);
+  const loanDisbursed = toMoney(revenue.loan);
+  const loanGross = loanDisbursed > 0 ? Math.max(toMoney(received.loan), loanDisbursed) : 0;
+  const gross = toMoney(toMoney(received.total) - toMoney(received.loan) + loanGross);
+  const subvention = toMoney(loanGross - loanDisbursed);
+  return { gross, net: toMoney(gross - subvention), subvention, sources: { ...noSources(), lumpsum: toMoney(gross - loanGross), loan: loanGross } };
+}
+
+const MONEY_KEYS = ['booked', 'pendingRealised', 'lastMonthRealised', 'realised', 'subvention', 'unrealised', 'netRealised', 'regRevenue'] as const;
+
+function blankMetrics(): any {
+  return { registrations: 0, admissions: 0, target: 0, booked: 0, pendingRealised: 0, lastMonthRealised: 0, realised: 0, subvention: 0, unrealised: 0, netRealised: 0, regRevenue: 0 };
+}
+
+function sumOrders(orders: ReportOrder[]) {
+  const out: any = { orders: orders.length };
+  for (const k of MONEY_KEYS) out[k] = toMoney(orders.reduce((s, o) => s + (Number((o as any)[k]) || 0), 0));
+  return out;
+}
+
+/** Extra report filters (MOM point 13): course vertical, course name, payment mode, order type. */
+function ctxFilters(query: any) {
+  const f: any = {};
+  if (query?.courseVertical && Types.ObjectId.isValid(String(query.courseVertical))) {
+    f.courseVertical = { $in: [new Types.ObjectId(String(query.courseVertical)), String(query.courseVertical)] };
+  }
+  if (query?.courseName) {
+    f.courseName = { $regex: String(query.courseName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+  }
+  if (query?.paymentMode) {
+    f.$or = [{ paymentMode: String(query.paymentMode) }, { paymentModes: String(query.paymentMode) }];
+  }
+  if (query?.orderType === OrderType.REGISTRATION) f.orderType = OrderType.REGISTRATION;
+  else if (query?.orderType === OrderType.ADMISSION) f.orderType = { $ne: OrderType.REGISTRATION };
+  return f;
 }
 
 function totalsOf(rows: any[]) {
   const sum = (k: string) => toMoney(rows.reduce((s, r) => s + (Number(r[k]) || 0), 0));
   const target = sum('target');
-  const realised = sum('realised');
+  const netRealised = sum('netRealised');
   return {
     people: rows.length,
     registrations: rows.reduce((s, r) => s + r.registrations, 0),
     admissions: rows.reduce((s, r) => s + r.admissions, 0),
     target,
     booked: sum('booked'),
+    pendingRealised: sum('pendingRealised'),
     lastMonthRealised: sum('lastMonthRealised'),
-    realised,
+    realised: sum('realised'),
+    subvention: sum('subvention'),
     unrealised: sum('unrealised'),
+    netRealised,
     regRevenue: sum('regRevenue'),
-    achievementPct: target > 0 ? round2((realised / target) * 100) : null,
+    achievementPct: target > 0 ? round2((netRealised / target) * 100) : null,
   };
-}
-
-const REG_STAGE = 'Registration Done';
-const ADM_STAGE = 'Admission Done';
-
-export interface ReportLead {
-  /** Lead _id */
-  id: string;
-  leadId: number | null;
-  name: string;
-  phone: string;
-  email: string;
-  city: string;
-  state: string;
-  source: string;
-  kind: 'registration' | 'admission';
-  /** who moved the lead to the stage (gets the credit) */
-  userId: string;
-  movedBy: string;
-  assignedTo: string;
-  /** when it was moved to the stage */
-  stageDate: Date;
-  currentStage: string;
-  status: string;
 }
 
 export interface ReportOrder {
@@ -661,19 +685,41 @@ export interface ReportOrder {
   courseName: string;
   leadId: number | null;
   orderType: string;
+  orderDate: Date | null;
   registrationDate: Date | null;
   admissionDate: Date | null;
   finalFee: number;
   registrationAmount: number;
   totalReceived: number;
+  /** loan partner cut on this order so far */
+  totalSubvention: number;
   paymentStatus: string;
+  approvalStatus: string;
+  approved: boolean;
+  createdByName: string;
+  punchedFor: string;
+  paymentModes: string[];
+  courseDuration: number | null;
+  totalFee: number;
+  discount: number;
+  GSTAmount: number;
+  GSTPercentage: number;
+  managerApproved: boolean;
+  adminApproved: boolean;
   /** registration | admission | lastMonth (admission of the previous month collecting now) */
   kind: 'registration' | 'admission' | 'lastMonth';
   booked: number;
+  /** received on an order that is not approved yet */
+  pendingRealised: number;
+  /** received on an approved order (gross: loans with the loan amount) */
   realised: number;
+  subvention: number;
+  netRealised: number;
   /** Received before the month started (admissions: usually the registration). */
   receivedBefore: number;
   unrealised: number;
   regRevenue: number;
   lastMonthRealised: number;
+  /** split of this row's money (realised, or pending approval when not approved) */
+  sources: MoneySources;
 }

@@ -52,6 +52,8 @@ import {
   UpskillabBatch,
   UpskillabBatchSchema,
 } from 'src/schema/enrolled_leads/upskillab-catalog.schema';
+import { OrderApprovalService } from './approval/order-approval.service';
+import { PendingOrderTaskModule } from './pending-tasks/pending-order-task.module';
 @Module({
   imports: [
     UserModule,
@@ -78,6 +80,7 @@ import {
     NotificationModule,
     OrderFinancialModule,
     RazorpayModule,
+    PendingOrderTaskModule,
   ],
   controllers: [OrderController],
   providers: [
@@ -88,6 +91,7 @@ import {
     OrderInvoiceService,
     OrderTargetReportService,
     OrderLmsService,
+    OrderApprovalService,
   ],
   exports: [OrderService, EmiCronService, OrderFinancialModule],
 })
