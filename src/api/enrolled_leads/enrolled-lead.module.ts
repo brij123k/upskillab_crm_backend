@@ -29,6 +29,11 @@ import { EnrolledLeadStageService } from './enrolled-lead-stage.service';
 import { UpskillabClient } from './upskillab.client';
 import { EnrolledLeadReportService } from './enrolled-lead-report.service';
 import { CampaignsModule } from '../campaigns/campaigns.module';
+import {
+  EnrolledEmailCampaign,
+  EnrolledEmailCampaignSchema,
+} from 'src/schema/enrolled_leads/enrolled-email-campaign.schema';
+import { EnrolledEmailService } from './enrolled-email.service';
 
 @Module({
   imports: [
@@ -44,6 +49,7 @@ import { CampaignsModule } from '../campaigns/campaigns.module';
       { name: UpskillabCourse.name, schema: UpskillabCourseSchema },
       { name: UpskillabBatch.name, schema: UpskillabBatchSchema },
       { name: User.name, schema: UserSchema },
+      { name: EnrolledEmailCampaign.name, schema: EnrolledEmailCampaignSchema },
     ]),
   ],
   controllers: [EnrolledLeadController],
@@ -53,6 +59,7 @@ import { CampaignsModule } from '../campaigns/campaigns.module';
     EnrolledLeadStageService,
     EnrolledLeadReportService,
     UpskillabClient,
+    EnrolledEmailService,
   ],
   exports: [EnrolledLeadSyncService],
 })

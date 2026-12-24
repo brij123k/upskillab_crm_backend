@@ -268,6 +268,29 @@ export class EnrolledLeadService {
     return students;
   }
 
+  /** Selected students the user can see, with their email (bulk email). */
+  async findAccessibleForEmail(ids: string[], user: any) {
+    const uniqueIds = [...new Set((ids || []).map(String))];
+    if (!uniqueIds.length) {
+      throw new BadRequestException('Select at least one enrolled student');
+    }
+    if (uniqueIds.some((id) => !Types.ObjectId.isValid(id))) {
+      throw new BadRequestException('One or more enrolled student ids are invalid');
+    }
+    const scope = await this.scopeMatch(user);
+    const students = await this.leadModel
+      .find({
+        _id: { $in: uniqueIds.map((id) => new Types.ObjectId(id)) },
+        ...(scope || {}),
+      })
+      .select('_id fullName username email')
+      .lean();
+    if (students.length !== uniqueIds.length) {
+      throw new ForbiddenException('One or more selected students are no longer available to you');
+    }
+    return students;
+  }
+
   // =========================================================
   // DETAIL
   // =========================================================

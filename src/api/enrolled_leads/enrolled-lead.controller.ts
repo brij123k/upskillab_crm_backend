@@ -7,9 +7,12 @@ import {
   Post,
   Query,
   Req,
+  UploadedFiles,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { FilesInterceptor } from '@nestjs/platform-express';
+import { ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from 'src/common/guards/jwt-auth.guard';
 import { RoleGuard } from 'src/common/guards/role.guard';
 import { EnrolledPermissionGuard } from './enrolled-permission.guard';
@@ -36,6 +39,7 @@ import { EnrolledLeadSyncService } from './enrolled-lead-sync.service';
 import { EnrolledLeadStageService } from './enrolled-lead-stage.service';
 import { BulkWhatsappDto } from 'src/api/whatsapp/dto/bulk-whatsapp.dto';
 import { CampaignLogic } from 'src/api/campaigns/campaigns.service';
+import { EMAIL_LIMITS, EnrolledEmailService } from './enrolled-email.service';
 
 const P = PERMISSIONS.ENROLLED_LEADS;
 
@@ -50,6 +54,7 @@ export class EnrolledLeadController {
     private readonly stages: EnrolledLeadStageService,
     private readonly report: EnrolledLeadReportService,
     private readonly campaigns: CampaignLogic,
+    private readonly emails: EnrolledEmailService,
   ) {}
 
   // ---------------- report: enrolled students by stage ----------------
@@ -174,6 +179,49 @@ export class EnrolledLeadController {
       req.user,
     );
     return this.campaigns.sendBulkEnrolledCampaign(dto, req.user, students);
+  }
+
+  // ---------------- bulk email ----------------
+
+  @Get('email/senders')
+  @RequirePermission(P.MODULE, P.ACTIONS.UPDATE)
+  @ApiOperation({ summary: 'Sender mailboxes configured on the backend, and the email limits' })
+  emailSenders() {
+    return this.emails.listSenders();
+  }
+
+  @Get('email/campaigns')
+  @RequirePermission(P.MODULE, P.ACTIONS.UPDATE)
+  @ApiOperation({ summary: 'Recent bulk emails (admins see all, others their own)' })
+  emailCampaigns(@Req() req: any, @Query('limit') limit?: string) {
+    return this.emails.listCampaigns(req.user, Number(limit) || 20);
+  }
+
+  @Get('email/campaigns/:campaignId')
+  @RequirePermission(P.MODULE, P.ACTIONS.UPDATE)
+  @ApiOperation({ summary: 'Progress of one bulk email' })
+  emailCampaign(@Param('campaignId') campaignId: string, @Req() req: any) {
+    return this.emails.getCampaign(campaignId, req.user);
+  }
+
+  @Post('email')
+  @RequirePermission(P.MODULE, P.ACTIONS.UPDATE)
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(
+    FilesInterceptor('attachments', EMAIL_LIMITS.maxAttachments, {
+      limits: {
+        fileSize: EMAIL_LIMITS.maxFileBytes,
+        fieldSize: EMAIL_LIMITS.maxHtmlChars + 1024,
+        files: EMAIL_LIMITS.maxAttachments,
+      },
+    }),
+  )
+  @ApiOperation({
+    summary:
+      'Email the selected enrolled students. multipart: enrolledLeadIds (JSON array), senderId, subject, html (images inline as data: URLs), attachments[] (optional files). {{name}} = student name. Sent in the background; follow GET email/campaigns/:id.',
+  })
+  sendEmail(@Body() body: any, @UploadedFiles() files: any[], @Req() req: any) {
+    return this.emails.send(body, files || [], req.user);
   }
 
   // ---------------- calls ----------------
