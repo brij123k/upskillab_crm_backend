@@ -32,6 +32,10 @@ import { CampaignsModule } from '../campaigns/campaigns.module';
 import {
   EnrolledEmailCampaign,
   EnrolledEmailCampaignSchema,
+  EnrolledEmailFile,
+  EnrolledEmailFileSchema,
+  EnrolledEmailJob,
+  EnrolledEmailJobSchema,
 } from 'src/schema/enrolled_leads/enrolled-email-campaign.schema';
 import { EnrolledEmailService } from './enrolled-email.service';
 
@@ -50,6 +54,8 @@ import { EnrolledEmailService } from './enrolled-email.service';
       { name: UpskillabBatch.name, schema: UpskillabBatchSchema },
       { name: User.name, schema: UserSchema },
       { name: EnrolledEmailCampaign.name, schema: EnrolledEmailCampaignSchema },
+      { name: EnrolledEmailJob.name, schema: EnrolledEmailJobSchema },
+      { name: EnrolledEmailFile.name, schema: EnrolledEmailFileSchema },
     ]),
   ],
   controllers: [EnrolledLeadController],

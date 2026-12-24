@@ -204,6 +204,13 @@ export class EnrolledLeadController {
     return this.emails.getCampaign(campaignId, req.user);
   }
 
+  @Post('email/campaigns/:campaignId/cancel')
+  @RequirePermission(P.MODULE, P.ACTIONS.UPDATE)
+  @ApiOperation({ summary: 'Stop a bulk email: mails still in the queue are not sent' })
+  cancelEmailCampaign(@Param('campaignId') campaignId: string, @Req() req: any) {
+    return this.emails.cancel(campaignId, req.user);
+  }
+
   @Post('email')
   @RequirePermission(P.MODULE, P.ACTIONS.UPDATE)
   @ApiConsumes('multipart/form-data')
@@ -218,7 +225,7 @@ export class EnrolledLeadController {
   )
   @ApiOperation({
     summary:
-      'Email the selected enrolled students. multipart: enrolledLeadIds (JSON array), senderId, subject, html (images inline as data: URLs), attachments[] (optional files). {{name}} = student name. Sent in the background; follow GET email/campaigns/:id.',
+      'Email the selected enrolled students. multipart: enrolledLeadIds (JSON array), senderId, subject, html (images inline as data: URLs), attachments[] (optional files). {{name}} = student name. Queued (one job per student, retried on temporary errors) and sent in the background; follow GET email/campaigns/:id.',
   })
   sendEmail(@Body() body: any, @UploadedFiles() files: any[], @Req() req: any) {
     return this.emails.send(body, files || [], req.user);
