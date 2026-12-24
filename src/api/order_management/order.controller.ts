@@ -234,7 +234,7 @@ export class OrderController {
     )
     @ApiOperation({
         summary:
-            'Add/update lumpsum, loan, subscription entries and credits. The whole order is re-validated. Approved orders additionally require the approve permission; recording received money requires record_payment; reductions/refunds require revert_payment.',
+            'Add/update lumpsum, loan, subscription entries and credits. The whole order is re-validated. Approved orders additionally require the approve permission; recording received money on an approved order requires record_payment (not while the order waits for approval); reductions/refunds require revert_payment.',
     })
     async updateFinancials(
         @Param('id') id: string,

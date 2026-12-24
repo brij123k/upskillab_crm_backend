@@ -643,7 +643,27 @@ describe('order create / update / approve', () => {
       },
       adminUser,
     );
-    // recording money requires record_payment
+    // Not approved yet: the counsellor completes the order without record_payment.
+    const pendingOrder: any = await orderService.createOrder(
+      baseOrderDto({
+        mobile: '9811100077',
+        email: 'pending.record@test.com',
+        lumpsumPayments: [{ registrationAmount: 10000, amountReceived: 10000 }],
+        credits: [{ amount: 90000, dueDate: '2030-01-01', remarks: 'x' }],
+      }),
+      BD,
+    );
+    expect(pendingOrder.Approved).toBeFalsy();
+    const raised: any = await financial.updateFinancials(
+      pendingOrder._id.toString(),
+      {
+        lumpsumPayments: [{ _id: pendingOrder.lumpsumPayments[0]._id.toString(), amountReceived: 30000 }],
+        credits: [{ _id: pendingOrder.credits[0]._id.toString(), amount: 70000 }],
+      },
+      { userId: BD, permissions: [{ module: 'orders', actions: ['update'] }] },
+    );
+    expect(raised.lumpsumPayments[0].amountReceived).toBe(30000);
+    // approved order: recording money requires record_payment
     await expect(
       financial.updateFinancials(
         id,
@@ -2552,5 +2572,45 @@ describe('GST as a percentage (default 18%)', () => {
   });
   it('accepts the GST-inclusive final fee from the form', () => {
     expect(() => computeOrderFees({ totalFee: 10000, GSTEnabled: true, GSTPercentage: 18, finalFee: 11800 })).not.toThrow();
+  });
+});
+
+describe('fee receipt: every payment with its own date', () => {
+  it('registration, admission top-up, loan and credit each keep their date / mode', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { receiptPayments, renderInvoicePdf } = require('../invoice/order-invoice.service');
+    const order: any = {
+      _id: new Types.ObjectId(),
+      orderDate: new Date('2026-12-01T06:00:00Z'),
+      studentName: 'Receipt Student',
+      finalFee: 100000,
+      totalFee: 100000,
+      remarks: 'LOAN TOTAL FEES 46K',
+      lumpsumPayments: [
+        {
+          amount: 30000,
+          registrationAmount: 5000,
+          amountReceived: 30000,
+          registrationPaymentDate: new Date('2026-12-02T06:00:00Z'),
+          registrationPaymentMode: 'UPI',
+          registrationTransactionId: 'REG-1',
+          paymentDate: new Date('2026-12-21T06:00:00Z'),
+          paymentMode: 'Cash',
+          receipts: [{ amount: 5000 }, { amount: 25000, receivedAt: new Date('2026-12-21T06:00:00Z') }],
+        },
+      ],
+      loans: [{ loanAmount: 44000, disbursementAmount: 35200, loanDate: new Date('2026-12-14T06:00:00Z'), disbursementDate: new Date('2026-12-14T06:00:00Z'), loanPartner: { name: 'Akshar' } }],
+      credits: [{ amount: 26000, status: 'Paid', paymentReferenceId: 'CR-1' }],
+    };
+    const rows: any[] = receiptPayments(order);
+    expect(rows.map((r: any) => [new Date(r.date).toISOString().slice(0, 10), r.mode, r.reference, r.amount])).toEqual([
+      ['2026-12-01', 'Credit', 'CR-1', 26000], // no payment date stored: falls back to the order date
+      ['2026-12-02', 'UPI', 'REG-1', 5000], // the registration keeps its own date / mode / reference
+      ['2026-12-14', 'Akshar Loan', '', 44000],
+      ['2026-12-21', 'Cash', '', 25000], // the admission payment
+    ]);
+    expect(rows.every((r: any) => !!r.date)).toBe(true);
+    const pdf = await renderInvoicePdf(order);
+    expect(pdf.length).toBeGreaterThan(1000);
   });
 });

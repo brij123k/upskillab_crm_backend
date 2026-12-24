@@ -86,21 +86,41 @@ export type ReceiptPayment = { date: any; reference: string; mode: string; amoun
 /** Every payment received on the order (loans with the loan amount, as on the order). */
 export function receiptPayments(order: any): ReceiptPayment[] {
   const rows: ReceiptPayment[] = [];
+  // Every row gets its own payment date (never "-"): the payment's date, else the
+  // entry's, else the order date.
+  const fallback = order.orderDate || order.createdAt;
   for (const l of (order.lumpsumPayments || []) as any[]) {
     if (l?.status === 'Failed' || l?.status === 'Refunded') continue;
     const receipts = Array.isArray(l.receipts) ? l.receipts.filter((r: any) => Number(r?.amount) > 0) : [];
+    // The registration (first money on the registration entry) keeps its own
+    // date / mode / reference; paymentDate / paymentMode hold the latest payment.
+    const isReg = Number(l.registrationAmount) > 0 && !!(l.registrationPaymentDate || l.registrationPaymentMode);
     let counted = 0;
-    for (const r of receipts) {
+    receipts.forEach((r: any, i: number) => {
       counted += Number(r.amount) || 0;
-      rows.push({ date: r.receivedAt || l.paymentDate, reference: r.referenceId || l.transactionId || '', mode: l.paymentMode || 'Lumpsum', amount: Number(r.amount) || 0 });
-    }
+      const first = i === 0 && isReg;
+      rows.push({
+        date: r.receivedAt || (first ? l.registrationPaymentDate : null) || l.paymentDate || l.createdAt || fallback,
+        reference: r.referenceId || (first ? l.registrationTransactionId : '') || l.transactionId || '',
+        mode: (first ? l.registrationPaymentMode : '') || l.paymentMode || 'Lumpsum',
+        amount: Number(r.amount) || 0,
+      });
+    });
     const rest = (Number(l.amountReceived) || 0) - counted;
-    if (rest > 0.009) rows.push({ date: l.paymentDate, reference: l.transactionId || '', mode: l.paymentMode || 'Lumpsum', amount: rest });
+    if (rest > 0.009) {
+      const first = !receipts.length && isReg;
+      rows.push({
+        date: (first ? l.registrationPaymentDate : null) || l.paymentDate || l.createdAt || fallback,
+        reference: (first ? l.registrationTransactionId : '') || l.transactionId || '',
+        mode: (first ? l.registrationPaymentMode : '') || l.paymentMode || 'Lumpsum',
+        amount: rest,
+      });
+    }
   }
   for (const l of (order.loans || []) as any[]) {
     if (l?.disbursementStatus === 'Cancelled' || !(Number(l.loanAmount) > 0)) continue;
     rows.push({
-      date: l.disbursementDate || l.loanDate,
+      date: l.disbursementDate || l.loanDate || fallback,
       reference: l.partnerLoanReference || '',
       mode: `${l.loanPartner?.name || 'Partner'} Loan`,
       amount: Number(l.loanAmount) || 0,
@@ -109,19 +129,19 @@ export function receiptPayments(order: any): ReceiptPayment[] {
   for (const s of (order.subscriptions || []) as any[]) {
     for (const p of (s.paymentHistory || []) as any[]) {
       if (p?.status !== 'SUCCESS') continue;
-      rows.push({ date: p.paidAt, reference: p.gatewayPaymentId || '', mode: `Autopay${p.installmentNo ? ` #${p.installmentNo}` : ''}`, amount: Number(p.amount) || 0 });
+      rows.push({ date: p.paidAt || p.scheduledDate || fallback, reference: p.gatewayPaymentId || '', mode: `Autopay${p.installmentNo ? ` #${p.installmentNo}` : ''}`, amount: Number(p.amount) || 0 });
     }
   }
   for (const c of (order.credits || []) as any[]) {
     if (c?.status !== 'Paid') continue;
-    rows.push({ date: c.paymentDate, reference: c.paymentReferenceId || '', mode: c.paymentMode || 'Credit', amount: Number(c.amount) || 0 });
+    rows.push({ date: c.paymentDate || c.updatedAt || fallback, reference: c.paymentReferenceId || '', mode: c.paymentMode || 'Credit', amount: Number(c.amount) || 0 });
   }
   // Older orders without the v2 structure.
   if (!rows.length && order.lumpsumDetails?.totalReceived) {
     rows.push({ date: order.lumpsumDetails.registrationDate || order.orderDate, reference: '', mode: 'Lumpsum', amount: Number(order.lumpsumDetails.totalReceived) || 0 });
   }
   if (!rows.length && order.loanDetails?.loanAmount) {
-    rows.push({ date: order.loanDetails.loanDate, reference: '', mode: 'Loan', amount: Number(order.loanDetails.loanAmount) || 0 });
+    rows.push({ date: order.loanDetails.loanDate || fallback, reference: '', mode: 'Loan', amount: Number(order.loanDetails.loanAmount) || 0 });
   }
   return rows.sort((a, b) => new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime());
 }
@@ -317,9 +337,7 @@ export function renderInvoicePdf(order: any): Promise<Buffer> {
     cell(L, y, W, ROW + 2, 'This is a system-generated receipt and does not require a signature.', { align: 'center', size: 9.5 });
     y += ROW + 2;
 
-    if (order.remarks) {
-      doc.font('Helvetica').fontSize(7.5).fillColor('#555555').text(`Remarks: ${order.remarks}`, L, y + 8, { width: W });
-    }
+    // Order remarks are internal notes: not printed on the receipt.
     doc.end();
   });
 }

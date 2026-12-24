@@ -566,6 +566,10 @@ export class OrderFinancialService {
       this.runInTransaction(async (session) => {
         const order = await this.loadOrder(orderId, session);
         const guard = order.updatedAt;
+        // Not approved yet: the counsellor is still completing the order (like a
+        // create) and the manager / admin approve every amount, so raising the
+        // received money needs no record_payment until the order is approved.
+        const wasApproved = !!order.Approved;
         patch = { ...patch };
 
         if (
@@ -645,6 +649,7 @@ export class OrderFinancialService {
         const revenueAfter = calculateActualRevenue(order).total;
         if (
           revenueAfter - revenueBefore > MONEY_EPSILON &&
+          wasApproved &&
           !options.skipRecordCheck &&
           !this.canRecord(actor)
         ) {
