@@ -560,9 +560,10 @@ export class UserLogic {
     };
   }
 
-  async getAllUsersWithProfile(user: any, status?: string | string[]) {
+  async getAllUsersWithProfile(user: any, status?: string | string[], includeAdmins = false) {
     if (this.hasFullUserAccess(user)) {
-      const users = await this.userData.getAllUsers(status);
+      // Admins are left out everywhere except where asked (Lead Management "Owner of").
+      const users = await this.userData.getAllUsers(status, includeAdmins);
 
       const userIds = users.map((u) => u._id);
 

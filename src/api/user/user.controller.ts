@@ -122,10 +122,10 @@ PERMISSIONS.USER.ACTIONS.READ,
 )
 @Get('profile')
 @ApiOperation({
-summary:"get all user detail by Profile"
+summary:"get all user detail by Profile. includeAdmins=true also lists admin users (Lead Management 'Owner of' filter; only for users with full user access)"
 })
 getAllUsersProfile(@Req() req:any){
-return this.logic.getAllUsersWithProfile(req.user, req.query?.status)
+return this.logic.getAllUsersWithProfile(req.user, req.query?.status, String(req.query?.includeAdmins) === 'true')
 }
 
 @UseGuards(JwtAuthGuard)

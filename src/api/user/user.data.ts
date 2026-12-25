@@ -135,7 +135,7 @@ toggleBlock(userId: string, isBlocked: boolean) {
   );
 }
 
-  async getAllUsers(status?: string | string[]) {
+  async getAllUsers(status?: string | string[], includeAdmins = false) {
   const query: any = {};
 
   this.applyStatusFilter(query, status);
@@ -149,8 +149,8 @@ toggleBlock(userId: string, isBlocked: boolean) {
     (role) => role._id.toString(),
   );
 
-  // Exclude Admin / Super Admin users
-  if (adminRoleIds.length) {
+  // Exclude Admin / Super Admin users (unless the caller asks for them)
+  if (adminRoleIds.length && !includeAdmins) {
     query.role = {
       $nin: adminRoleIds,
     };
