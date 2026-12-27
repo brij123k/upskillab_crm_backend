@@ -21,6 +21,11 @@ export class AttendanceData {
       .populate('userId', 'name email employeeId');
   }
 
+  /** Pending recheck requests of this day are answered by a direct status change. */
+  closePendingRechecks(attendanceId: string, reviewerId: string, remark: string) {
+    return this.attendanceRecheckData.closePendingForAttendance(attendanceId, reviewerId, remark);
+  }
+
 findByUserAndDate(userId: string, date: Date) {
   const startDate = new Date(date);
   startDate.setHours(0, 0, 0, 0);

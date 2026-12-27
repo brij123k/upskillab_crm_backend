@@ -146,23 +146,34 @@ export class AttendanceRecheckLogic {
       );
     }
 
+    // findById populates attendanceId: take the id from the document, not
+    // toString() of it (that printed the whole object and every approval failed).
+    const attendanceId: string =
+      (request.attendanceId as any)?._id?.toString?.() ||
+      (request.attendanceId as any)?.toString?.() ||
+      '';
+
     if (
       dto.action ===
       AttendanceRecheckAction.APPROVE
     ) {
-      const attendance =
-        await this.attendanceData.findById(
-          request.attendanceId.toString(),
+      if (!Types.ObjectId.isValid(attendanceId)) {
+        throw new NotFoundException(
+          'The attendance day of this request no longer exists',
         );
+      }
+
+      const attendance =
+        await this.attendanceData.findById(attendanceId);
 
       if (!attendance) {
         throw new NotFoundException(
-          'Attendance not found',
+          'The attendance day of this request no longer exists',
         );
       }
 
       await this.attendanceData.changeStatus(
-        request.attendanceId.toString(),
+        attendanceId,
         request.requestedStatus,
         dto.remark ||
           'Attendance changed after employee recheck request',
@@ -178,6 +189,16 @@ export class AttendanceRecheckLogic {
           .applySandwich(attendanceUser, attendance.date, attendance.date)
           .catch(() => undefined);
       }
+
+      // Other pending requests for the same day are answered too.
+      await this.recheckData
+        .closePendingForAttendance(
+          attendanceId,
+          reviewerId,
+          'Attendance updated from another request for this day',
+          requestId,
+        )
+        .catch(() => undefined);
 
       return this.recheckData.review(
         requestId,

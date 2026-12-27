@@ -1090,6 +1090,14 @@ export class AttendanceLogic {
     throw new NotFoundException('Attendance not found');
   }
 
+  // The employee's pending recheck for this day is answered by this change
+  // (otherwise it keeps showing on the calendar and in the requests list).
+  try {
+    await this.data.closePendingRechecks(id, changedBy, `Attendance marked ${dto.status} by admin / HR`);
+  } catch (e: any) {
+    this.logger.warn(`Could not close the recheck requests of attendance ${id}: ${e?.message}`);
+  }
+
   // The change can start / end a sandwich (absent ↔ present) around this day.
   const owner = (updated as any).userId?._id?.toString?.() || (updated as any).userId?.toString?.();
   if (owner) {

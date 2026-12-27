@@ -119,6 +119,33 @@ export class AttendanceRecheckData {
   }
 
 
+/**
+ * Closes the pending requests of an attendance day (the day was changed by
+ * an admin / HR directly, or another request for it was approved).
+ */
+closePendingForAttendance(
+  attendanceId: string,
+  reviewerId: string,
+  remark: string,
+  exceptRequestId?: string,
+) {
+  return this.model.updateMany(
+    {
+      attendanceId: new Types.ObjectId(attendanceId),
+      status: 'pending',
+      ...(exceptRequestId ? { _id: { $ne: new Types.ObjectId(exceptRequestId) } } : {}),
+    },
+    {
+      $set: {
+        status: 'completed',
+        reviewedBy: Types.ObjectId.isValid(reviewerId) ? new Types.ObjectId(reviewerId) : undefined,
+        reviewedAt: new Date(),
+        reviewRemark: remark,
+      },
+    },
+  );
+}
+
 async findActiveByAttendanceIds(attendanceIds: string[]) {
   if (!attendanceIds.length) {
     return [];
