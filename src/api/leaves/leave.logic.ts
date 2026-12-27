@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
@@ -36,7 +36,7 @@ type LeavePolicyInput = {
 };
 
 @Injectable()
-export class LeaveLogic {
+export class LeaveLogic implements OnModuleInit {
   constructor(
   private readonly data: LeaveData,
   private readonly policyData: LeavePolicyData,
@@ -60,6 +60,38 @@ export class LeaveLogic {
 ) {}
 
   private readonly logger = new Logger(LeaveLogic.name);
+
+  /**
+   * Leave policies are one per role PER YEAR (unique { roleId, year }).
+   * Older databases still carry a unique index on roleId alone (roleId_1),
+   * which refuses a 2027 policy when the role has a 2026 one. Drop it and
+   * let the schema indexes (roleId non-unique + { roleId, year } unique) be built.
+   */
+  async onModuleInit() {
+    await this.fixLeavePolicyIndexes();
+  }
+
+  async fixLeavePolicyIndexes() {
+    try {
+      const indexes: any[] = await this.leavePolicyModel.collection.indexes();
+      const legacy = indexes.filter((ix) => {
+        const keys = Object.keys(ix.key || {});
+        return ix.unique && keys.length === 1 && keys[0] === 'roleId';
+      });
+      for (const ix of legacy) {
+        await this.leavePolicyModel.collection.dropIndex(ix.name);
+        this.logger.warn(`Dropped legacy unique leave policy index ${ix.name} (one policy per role per year is allowed)`);
+      }
+      if (legacy.length) await this.leavePolicyModel.createIndexes();
+      return legacy.map((ix) => ix.name);
+    } catch (e: any) {
+      // e.g. the collection does not exist yet – nothing to fix
+      if (e?.codeName !== 'NamespaceNotFound') {
+        this.logger.error(`Could not check leave policy indexes: ${e?.message}`);
+      }
+      return [];
+    }
+  }
 
   /**
    * Re-decides the attendance of the leave days that already happened (today
@@ -529,7 +561,7 @@ async createPolicy(dto: CreateLeavePolicyDto) {
     );
   }
 
-  const policy = await this.policyData.create({
+  const doc = {
     roleId: new Types.ObjectId(dto.roleId),
     year: dto.year,
     monthlyCL: dto.monthlyCL,
@@ -542,7 +574,20 @@ async createPolicy(dto: CreateLeavePolicyDto) {
       dto.maxCarryForwardEL ?? 0,
     leaveCancelCutoff: dto.leaveCancelCutoff?.trim() || undefined,
     isActive: dto.isActive ?? true,
-  });
+  };
+
+  let policy;
+  try {
+    policy = await this.policyData.create(doc);
+  } catch (e: any) {
+    if (e?.code !== 11000) throw e;
+    // A leftover one-policy-per-role index can still refuse it: repair once and retry.
+    const fixed = await this.fixLeavePolicyIndexes();
+    if (!fixed.length || (await this.policyData.findByRoleAndYear(dto.roleId, dto.year))) {
+      throw new BadRequestException(`Leave policy already exists for ${role.name} (${dto.year})`);
+    }
+    policy = await this.policyData.create(doc);
+  }
 
   return {
     success: true,
