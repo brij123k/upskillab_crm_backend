@@ -78,6 +78,22 @@ userAttendence(
     return this.logic.calendar(target, month, year);
   }
 
+  @Get('calendar/overview')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Admin: a month of all working employees – per day counts by status + holidays' })
+  calendarOverview(@Req() req: any, @Query('month') month?: string, @Query('year') year?: string) {
+    if (!isAdminUser(req.user) && !req.user?.isSuperAdmin) throw new ForbiddenException('Only admins can see everyone');
+    return this.logic.monthOverview(month, year);
+  }
+
+  @Get('calendar/day')
+  @UseGuards(JwtAuthGuard)
+  @ApiOperation({ summary: 'Admin: one day (date=YYYY-MM-DD) of all working employees with their attendance record' })
+  calendarDay(@Req() req: any, @Query('date') date?: string) {
+    if (!isAdminUser(req.user) && !req.user?.isSuperAdmin) throw new ForbiddenException('Only admins can see everyone');
+    return this.logic.dayOverview(date);
+  }
+
   @Post('reconcile')
   // @UseGuards(JwtAuthGuard, RoleGuard)
   // @Roles('Admin', 'bd')

@@ -356,6 +356,14 @@ async findAll(filters: any = {}) {
     return this.model.findByIdAndDelete(id);
   }
 
+  /** How many records of each status per day, for the given employees (from <= date < to). */
+  countByDayAndStatus(userIds: Types.ObjectId[], from: Date, to: Date) {
+    return this.model.aggregate([
+      { $match: { userId: { $in: userIds }, date: { $gte: from, $lt: to } } },
+      { $group: { _id: { date: '$date', status: '$status' }, n: { $sum: 1 } } },
+    ]);
+  }
+
   /** Records of one employee between two instants, oldest first (plain objects). */
   findByUserBetween(userId: string, from: Date, to: Date) {
     return this.model

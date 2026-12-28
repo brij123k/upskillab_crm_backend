@@ -12,6 +12,7 @@ import { LeaveData } from '../leaves/leave.data';
 import { LeaveRevokeStatus, LeaveStatus, LeaveType } from 'src/schema/leave.schema';
 import { ChangeAttendanceStatusDto } from 'src/dto/attendance/change-attendance-status.dto';
 import { HolidayLogic } from '../holiday/holiday.logic';
+import { HOLIDAY_TYPE_LABELS, HolidayType, NOT_PUBLIC_HOLIDAY_LIMIT } from 'src/schema/holiday.schema';
 import { UserLeaveBalanceService } from '../leaves/user-leave-balance/user-leave-balance.service';
 import { EmailService } from 'src/common/services/email.service';
 import { User } from 'src/schema/user.schema';
@@ -182,6 +183,67 @@ export class AttendanceLogic {
   }
 
   /**
+   * Not-a-public holidays the employee took (day off, not logged in) in the
+   * year of `day`, before `day`. A day set to holiday by hand counts too.
+   */
+  async notPublicHolidaysTaken(userId: string, day: Date) {
+    const yearStart = new Date(day.getFullYear(), 0, 1);
+    const holidays: any[] = await this.holidayLogic.notPublicBetween(yearStart, this.startOfDay(day));
+    if (!holidays.length) return [] as Date[];
+    const keys = new Set(holidays.map((h) => this.startOfDay(h.date).getTime()));
+    const records: any[] = await this.data.findByUserBetween(userId, yearStart, new Date(this.startOfDay(day).getTime() - 1));
+    return records
+      .filter((r) => r.status === AttendanceStatus.HOLIDAY && keys.has(this.startOfDay(new Date(r.date)).getTime()))
+      .map((r) => this.startOfDay(new Date(r.date)))
+      .sort((a, b) => a.getTime() - b.getTime());
+  }
+
+  /**
+   * The employee's not-a-public holidays of a year: how many were taken (up
+   * to today), how many are left, and the holiday list with what happened.
+   */
+  async notPublicSummary(userId: string, year: number) {
+    const today = this.startOfDay();
+    const yearEnd = new Date(year + 1, 0, 1);
+    const upTo = today < yearEnd ? today : yearEnd;
+    const [taken, all] = await Promise.all([
+      this.notPublicHolidaysTaken(userId, upTo),
+      this.holidayLogic.notPublicBetween(new Date(year, 0, 1), yearEnd),
+    ]);
+    const used = taken.length;
+    return {
+      limit: NOT_PUBLIC_HOLIDAY_LIMIT,
+      used,
+      remaining: Math.max(0, NOT_PUBLIC_HOLIDAY_LIMIT - used),
+      limitReached: used >= NOT_PUBLIC_HOLIDAY_LIMIT,
+      takenDates: taken,
+      totalInYear: (all as any[]).length,
+    };
+  }
+
+  /** What a not-a-public holiday means for this employee (shown on the calendar). */
+  private notPublicDayState(holiday: any, summary: { limit: number; used: number; limitReached: boolean; takenDates: Date[] }) {
+    const day = this.startOfDay(holiday.date);
+    const taken = summary.takenDates.some((d) => d.getTime() === day.getTime());
+    if (taken) {
+      return { state: 'taken', message: `Taken – ${summary.used} / ${summary.limit} used this year.` };
+    }
+    if (day < this.startOfDay()) {
+      return { state: 'not_taken', message: 'Not counted.' };
+    }
+    if (summary.limitReached) {
+      return {
+        state: 'limit_reached',
+        message: `You can't take this holiday: you have already used all ${summary.limit} optional holidays this year. If you don't log in on this day it will be marked absent.`,
+      };
+    }
+    return {
+      state: 'available',
+      message: `${summary.used} / ${summary.limit} used this year.`,
+    };
+  }
+
+  /**
    * Decides one past day of one employee and saves it:
    *  1. week off / holiday – worked with the KRA complete → present + comp off
    *     (added to the leave balance once); otherwise week off / holiday;
@@ -199,7 +261,40 @@ export class AttendanceLogic {
 
     const loggedIn = this.hasRealLogin(existing, day);
     const sunday = this.isSunday(day);
-    const holiday: any = sunday ? null : await this.holidayLogic.isHoliday(day);
+    let holiday: any = sunday ? null : await this.holidayLogic.isHoliday(day);
+
+    // Not a public holiday: logged in → an ordinary working day (not counted);
+    // not logged in → one of the yearly allowance; past the limit → absent.
+    let notPublicNote: string | null = null;
+    let notPublicInfo: Record<string, any> | null = null;
+    let notPublicLimitReached = false;
+    if (holiday && holiday.type === HolidayType.NOT_PUBLIC) {
+      const label = `Optional holiday (${holiday.name})`;
+      if (loggedIn) {
+        notPublicNote = `${label} – logged in, counted as a working day`;
+        holiday = null;
+      } else {
+        const taken = await this.notPublicHolidaysTaken(userId, day);
+        if (taken.length >= NOT_PUBLIC_HOLIDAY_LIMIT) {
+          notPublicLimitReached = true;
+          notPublicNote = `${label} – yearly limit of ${NOT_PUBLIC_HOLIDAY_LIMIT} already used, not logged in = absent`;
+          notPublicInfo = {
+            holidayId: holiday?._id?.toString?.() || null,
+            holidayName: holiday?.name || null,
+            holidayType: HolidayType.NOT_PUBLIC,
+            notPublicUsed: taken.length,
+            notPublicLimit: NOT_PUBLIC_HOLIDAY_LIMIT,
+          };
+          holiday = null;
+        } else {
+          notPublicInfo = {
+            holidayType: HolidayType.NOT_PUBLIC,
+            notPublicUsed: taken.length + 1,
+            notPublicLimit: NOT_PUBLIC_HOLIDAY_LIMIT,
+          };
+        }
+      }
+    }
     const offType: 'week_off' | 'holiday' | null = sunday ? 'week_off' : holiday ? 'holiday' : null;
 
     let payload: Record<string, any> | null = null;
@@ -212,6 +307,8 @@ export class AttendanceLogic {
             holidayId: holiday?._id?.toString?.() || null,
             holidayName: holiday?.name || null,
             holidayDescription: holiday?.description || null,
+            holidayType: holiday?.type || HolidayType.NATIONAL,
+            ...(notPublicInfo || {}),
           }
         : {};
       if (loggedIn) {
@@ -241,7 +338,11 @@ export class AttendanceLogic {
                 status: AttendanceStatus.HOLIDAY,
                 dayType: 'holiday',
                 compOff: false,
-                reason: [holiday?.name || 'Holiday', holiday?.description].filter(Boolean).join(' – '),
+                reason: [
+                  holiday?.name || 'Holiday',
+                  holiday?.description,
+                  notPublicInfo ? `Optional holiday ${notPublicInfo.notPublicUsed} of ${NOT_PUBLIC_HOLIDAY_LIMIT} used` : null,
+                ].filter(Boolean).join(' – '),
                 kraResult: { source: 'holiday', ...holidayInfo },
               };
       }
@@ -264,10 +365,19 @@ export class AttendanceLogic {
             leaveStatus: LeaveStatus.APPROVED,
           },
         };
+      } else if (notPublicLimitReached) {
+        payload = {
+          status: AttendanceStatus.ABSENT,
+          compOff: false,
+          reason: notPublicNote,
+          kraResult: { source: 'not_public_limit', ...notPublicInfo },
+        };
+        unset.leaveType = '';
       } else {
         const kra: any = await this.kraLogic.compareByUser(userId, day);
         const status = (kra?.status || AttendanceStatus.PRESENT) as AttendanceStatus;
         const notes: string[] = [];
+        if (notPublicNote) notes.push(notPublicNote);
         if (!loggedIn && !existing) notes.push('Not logged in');
         if (leave && leave.status === LeaveStatus.PENDING) {
           notes.push(`${LEAVE_LABELS[String(leave.leaveType).toUpperCase()] || 'Leave'} pending approval`);
@@ -676,6 +786,98 @@ export class AttendanceLogic {
   /*  Calendar                                                                */
   /* ======================================================================== */
 
+  private holidayForCalendar(h: any) {
+    return {
+      _id: h._id,
+      date: h.date,
+      name: h.name,
+      description: h.description || '',
+      type: h.type || HolidayType.NATIONAL,
+      typeLabel: HOLIDAY_TYPE_LABELS[h.type || HolidayType.NATIONAL],
+    };
+  }
+
+  /** Working employees who had joined by `day` (or with no joining date). */
+  private async employeesOn(day: Date) {
+    return (await this.workingEmployees()).filter((e) => !e.joinedOn || e.joinedOn <= day);
+  }
+
+  /**
+   * The month of ALL working employees for the calendar (no employee
+   * selected): per day how many are present / absent / ..., and holidays.
+   */
+  async monthOverview(monthQuery?: string, yearQuery?: string) {
+    const now = new Date();
+    const year = yearQuery ? Number(yearQuery) : now.getFullYear();
+    const month = monthQuery ? Number(monthQuery) : now.getMonth() + 1;
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+      throw new BadRequestException('Invalid month / year');
+    }
+    const start = new Date(year, month - 1, 1);
+    const end = new Date(year, month, 1);
+    const employees = await this.workingEmployees();
+    const ids = employees.map((e) => new Types.ObjectId(e.userId));
+    const [rows, holidays] = await Promise.all([
+      ids.length ? this.data.countByDayAndStatus(ids, start, end) : Promise.resolve([] as any[]),
+      this.holidayLogic.findAll({ month: String(month), year: String(year), isActive: 'true' }),
+    ]);
+    const byDay = new Map<number, Record<string, number>>();
+    for (const r of rows as any[]) {
+      const key = this.startOfDay(new Date(r._id.date)).getTime();
+      const counts = byDay.get(key) || {};
+      const status = r._id.status || 'other';
+      counts[status] = (counts[status] || 0) + r.n;
+      byDay.set(key, counts);
+    }
+    return {
+      month,
+      year,
+      totalEmployees: employees.length,
+      days: [...byDay.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([t, counts]) => ({ date: new Date(t), counts })),
+      holidays: (holidays as any[]).map((h) => this.holidayForCalendar(h)),
+    };
+  }
+
+  /**
+   * One day of ALL working employees: each with their attendance record of
+   * that day (same shape as the calendar records) or null.
+   */
+  async dayOverview(dateQuery?: string) {
+    const m = String(dateQuery || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) throw new BadRequestException('date must be YYYY-MM-DD');
+    const day = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    if (Number.isNaN(day.getTime())) throw new BadRequestException('Invalid date');
+    const employees = await this.employeesOn(day);
+    const [users, records, holiday] = await Promise.all([
+      this.userModel
+        .find({ _id: { $in: employees.map((e) => new Types.ObjectId(e.userId)) } })
+        .select('_id name email employeeId')
+        .lean(),
+      this.data.findAll({ fromDate: day, toDate: this.endOfDay(day) }),
+      this.holidayLogic.isHoliday(day),
+    ]);
+    const recordOf = new Map<string, any>();
+    for (const r of records as any[]) {
+      const uid = r?.userId?._id?.toString?.() || r?.userId?.toString?.();
+      if (uid && !recordOf.has(uid)) recordOf.set(uid, r);
+    }
+    return {
+      date: day,
+      holiday: holiday ? this.holidayForCalendar(holiday) : null,
+      employees: (users as any[])
+        .map((u) => ({
+          _id: String(u._id),
+          name: u.name || '',
+          email: u.email || '',
+          employeeId: u.employeeId ?? null,
+          record: recordOf.get(String(u._id)) || null,
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    };
+  }
+
   /**
    * A month of one employee for the calendar: attendance records, holidays
    * (with their reason, future ones too) and leaves (pending / approved).
@@ -689,6 +891,7 @@ export class AttendanceLogic {
     }
     const start = new Date(year, month - 1, 1);
     const end = this.endOfDay(new Date(year, month, 0));
+    const notPublic = await this.notPublicSummary(userId, year);
     const [records, holidays, leaves] = await Promise.all([
       this.data.findAll({ userId, month: String(month), year: String(year) }),
       this.holidayLogic.findAll({ month: String(month), year: String(year), isActive: 'true' }),
@@ -705,7 +908,11 @@ export class AttendanceLogic {
         date: h.date,
         name: h.name,
         description: h.description || '',
+        type: h.type || HolidayType.NATIONAL,
+        typeLabel: HOLIDAY_TYPE_LABELS[h.type || HolidayType.NATIONAL],
+        ...(h.type === HolidayType.NOT_PUBLIC ? { notPublic: this.notPublicDayState(h, notPublic) } : {}),
       })),
+      notPublicHolidays: notPublic,
       leaves: (leaves as any[]).map((l: any) => ({
         _id: l._id,
         leaveType: l.leaveType,

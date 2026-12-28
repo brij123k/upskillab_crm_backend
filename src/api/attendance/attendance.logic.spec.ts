@@ -58,6 +58,7 @@ const kraLogic: any = {
 const holidayLogic: any = {
   isHoliday: jest.fn(async (d: Date) => holidays[key(d)] || null),
   findAll: jest.fn(async () => Object.values(holidays)),
+  notPublicBetween: jest.fn(async () => []),
 };
 const leaveData: any = {
   findByUserInRange: jest.fn(async (_u: string, start: Date, end: Date, opts: any) =>

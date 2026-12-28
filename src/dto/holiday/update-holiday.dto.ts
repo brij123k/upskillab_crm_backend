@@ -1,4 +1,5 @@
-import { IsBoolean, IsDateString, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsDateString, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { HolidayType } from 'src/schema/holiday.schema';
 
 export class UpdateHolidayDto {
   @IsString()
@@ -13,6 +14,10 @@ export class UpdateHolidayDto {
   @IsString()
   @IsOptional()
   description?: string;
+
+  @IsEnum(HolidayType, { message: 'Holiday type must be national, regional, government or not_public' })
+  @IsOptional()
+  type?: HolidayType;
 
   @IsBoolean()
   @IsOptional()

@@ -82,6 +82,13 @@ findAll(filters: any = {}) {
     });
   }
 
+  findNotPublicBetween(from: Date, to: Date) {
+    return this.model
+      .find({ type: 'not_public', isActive: true, date: { $gte: from, $lt: to } })
+      .sort({ date: 1 })
+      .lean();
+  }
+
   update(id: string, data: any) {
     return this.model.findByIdAndUpdate(
       id,

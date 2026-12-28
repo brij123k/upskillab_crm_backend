@@ -12,6 +12,7 @@ import { Types } from 'mongoose';
 import { HolidayData } from './holiday.data';
 import { CreateHolidayDto } from 'src/dto/holiday/create-holiday.dto';
 import { UpdateHolidayDto } from 'src/dto/holiday/update-holiday.dto';
+import { HolidayType } from 'src/schema/holiday.schema';
 
 @Injectable()
 export class HolidayLogic {
@@ -27,15 +28,28 @@ export class HolidayLogic {
    * that day is decided again for every working employee (in the background).
    * Future days need nothing: the calendar shows the holiday from the list.
    */
-  private redecideDays(dates: (Date | null | undefined)[]) {
+  private redecideDays(dates: (Date | null | undefined)[], notPublic = false) {
     const yesterday = this.startOfDay(new Date());
     yesterday.setDate(yesterday.getDate() - 1);
-    const days = [...new Set(dates.filter(Boolean).map((d) => this.startOfDay(d as Date).getTime()))]
+    const changed = [...new Set(dates.filter(Boolean).map((d) => this.startOfDay(d as Date).getTime()))]
       .map((t) => new Date(t))
       .filter((d) => d <= yesterday);
-    if (!days.length) return;
+    if (!changed.length) return;
     void (async () => {
       try {
+        // A not-a-public holiday changes the count of the later ones of that
+        // year too (the 6th not logged in is absent): decide those again.
+        const keys = new Set(changed.map((d) => d.getTime()));
+        if (notPublic) {
+          const first = new Date(Math.min(...changed.map((d) => d.getTime())));
+          const lastYear = Math.max(...changed.map((d) => d.getFullYear()));
+          const later = await this.data.findNotPublicBetween(first, new Date(lastYear + 1, 0, 1));
+          for (const h of later as any[]) {
+            const d = this.startOfDay(h.date);
+            if (d <= yesterday) keys.add(d.getTime());
+          }
+        }
+        const days = [...keys].sort((a, b) => a - b).map((t) => new Date(t));
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const { AttendanceLogic } = require('../attendance/attendance.logic');
         const attendance = this.moduleRef.get(AttendanceLogic, { strict: false });
@@ -84,9 +98,10 @@ export class HolidayLogic {
       name: dto.name.trim(),
       date: normalizedDate,
       description: dto.description?.trim(),
+      type: dto.type || HolidayType.NATIONAL,
       isActive: dto.isActive ?? true,
     });
-    this.redecideDays([normalizedDate]);
+    this.redecideDays([normalizedDate], created.type === HolidayType.NOT_PUBLIC);
     return created;
   }
 
@@ -133,6 +148,10 @@ export class HolidayLogic {
       payload.isActive = dto.isActive;
     }
 
+    if (dto.type !== undefined) {
+      payload.type = dto.type;
+    }
+
     if (dto.date !== undefined) {
       const date = new Date(dto.date);
 
@@ -157,7 +176,10 @@ export class HolidayLogic {
     }
 
     const updated = await this.data.update(id, payload);
-    this.redecideDays([existing.date, payload.date]);
+    const typeChanged = payload.type !== undefined && payload.type !== (existing.type || HolidayType.NATIONAL);
+    const activeChanged = payload.isActive !== undefined && payload.isActive !== existing.isActive;
+    const notPublic = existing.type === HolidayType.NOT_PUBLIC || payload.type === HolidayType.NOT_PUBLIC;
+    this.redecideDays([existing.date, payload.date], notPublic && (typeChanged || activeChanged || !!payload.date));
     return updated;
   }
 
@@ -173,7 +195,7 @@ export class HolidayLogic {
     }
 
     const deleted = await this.data.delete(id);
-    this.redecideDays([existing.date]);
+    this.redecideDays([existing.date], existing.type === HolidayType.NOT_PUBLIC);
     return deleted;
   }
 
@@ -181,5 +203,10 @@ export class HolidayLogic {
     const normalizedDate = this.startOfDay(date);
 
     return this.data.findByDate(normalizedDate);
+  }
+
+  /** Active not-a-public holidays with from <= date < to, oldest first. */
+  notPublicBetween(from: Date, to: Date) {
+    return this.data.findNotPublicBetween(from, to);
   }
 }
